@@ -289,3 +289,97 @@ def plot_example_steps(
         fontsize=15,
     )
     save_and_show(figure, "paso_a_paso.png", output_dir)
+
+
+def plot_image_prediction(
+    image_path: Path,
+    prediction: dict[str, object],
+    output_dir: Path,
+    expected_text: str | None = None,
+    reference_polygon: list[tuple[int, int]] | None = None,
+) -> None:
+    """Muestra la detección automática y, si existe, la anotación de referencia."""
+    with Image.open(image_path) as image_file:
+        source = image_file.convert("RGB")
+        scale = min(1400 / source.width, 900 / source.height, 1)
+        preview = source.resize(
+            (round(source.width * scale), round(source.height * scale)),
+            Image.Resampling.LANCZOS,
+        )
+        draw = ImageDraw.Draw(preview)
+        if reference_polygon:
+            draw.polygon(
+                [
+                    (round(x * scale), round(y * scale))
+                    for x, y in reference_polygon
+                ],
+                outline="red",
+                width=4,
+            )
+        if prediction["detected"]:
+            box = prediction["box"]
+            rectangle = tuple(round(value * scale) for value in box)
+            draw.rectangle(rectangle, outline="deepskyblue", width=5)
+            for number, character_box in enumerate(
+                prediction["character_boxes"], start=1
+            ):
+                char_rectangle = tuple(
+                    round(value * scale) for value in character_box
+                )
+                draw.rectangle(char_rectangle, outline="yellow", width=2)
+                draw.text(
+                    (char_rectangle[0], max(0, char_rectangle[1] - 16)),
+                    str(number),
+                    fill="yellow",
+                )
+            plate_crop = source.crop(box)
+        else:
+            plate_crop = None
+
+    figure, axes = plt.subplots(1, 2, figsize=(14, 6))
+    axes[0].imshow(preview)
+    axes[0].set_title(
+        "Imagen: azul = detección, rojo = anotación JSON, amarillo = caracteres"
+        if reference_polygon
+        else "Imagen completa: caja azul = región detectada"
+    )
+    axes[0].axis("off")
+
+    if plate_crop is not None:
+        axes[1].imshow(plate_crop)
+        if prediction["character_boxes"]:
+            expected_line = (
+                f"\nAnotada: {expected_text}" if expected_text is not None else ""
+            )
+            axes[1].set_title(
+                f"Leída: {prediction['text']}{expected_line}\n"
+                f"Puntuación SVM: {prediction['score']:.2f} "
+                "(no es una probabilidad)"
+            )
+        else:
+            axes[1].text(
+                0.5,
+                0.5,
+                "Región localizada, pero no se segmentaron caracteres",
+                ha="center",
+                va="center",
+                color="white",
+                bbox={"facecolor": "black", "alpha": 0.7, "pad": 6},
+                transform=axes[1].transAxes,
+            )
+            axes[1].set_title(
+                f"Puntuación SVM: {prediction['score']:.2f} (no es una probabilidad)"
+            )
+    else:
+        axes[1].text(
+            0.5,
+            0.5,
+            "No se encontró una región de matrícula\ncon suficiente puntuación.",
+            ha="center",
+            va="center",
+            transform=axes[1].transAxes,
+        )
+        axes[1].set_title("Sin detección")
+    axes[1].axis("off")
+    figure.suptitle(f"Detección automática — {image_path.name}", fontsize=14)
+    save_and_show(figure, "deteccion_automatica.png", output_dir)
