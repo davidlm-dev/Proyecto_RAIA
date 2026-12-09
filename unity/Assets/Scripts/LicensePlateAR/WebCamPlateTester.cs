@@ -1,0 +1,1015 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Threading.Tasks;
+using TMPro;
+using UnityEngine;
+using UnityEngine.UI;
+
+namespace ProyectoRAIA.LicensePlateAR
+{
+    /// <summary>
+    /// Interfaz AR minimalista de cristal translúcido al margen izquierdo con:
+    /// - Matrícula española realista (banda azul EU con 12 estrellas + 'E')
+    /// - CONFIANZA (% · ÓPTIMA/ALTA/MEDIA) + barra cápsula verde menta
+    /// - IMÁGENES COTEJADAS ("X de Y") + anillo radial 360°
+    /// - HISTORIAL de lecturas previas con hora real
+    /// </summary>
+    public class WebCamPlateTester : MonoBehaviour
+    {
+        [Header("Cámara")]
+        [Tooltip("Palabra clave para priorizar la cámara virtual (ej. OBS Virtual Camera, DroidCam).")]
+        [SerializeField] private string preferredCameraKeyword = "OBS Virtual Camera";
+        [SerializeField] private int processingWidth = 640;
+        [SerializeField] private float analysisIntervalSeconds = 0.08f;
+
+        [Header("Reconocimiento (Matrícula española NNNN LLL)")]
+        [SerializeField] private string weightsFileName = "plate_svm_weights.json";
+        [SerializeField] private int minVotesToConfirm = 2;
+        [SerializeField] private bool strictSpanishOnly = true;
+        [SerializeField] private float minConfidence = 0.74f;
+
+        [Header("Interfaz")]
+        [SerializeField] private TMP_FontAsset uiFont;
+
+        [Header("Suavizado visual")]
+        [SerializeField] private float boxSmoothSpeed = 14f;
+        [SerializeField] private float holdSecondsAfterLoss = 0.45f;
+
+        private struct PlateHistoryEntry
+        {
+            public int PreviousCount;
+            public string LastTimeFormatted;
+        }
+
+        private WebCamTexture _webCam;
+        private WebCamDevice[] _devices;
+        private int _currentDeviceIndex;
+
+        private HogSvmClassifier _classifier;
+        private PlateZoneDetector _detector;
+        private PlateTemporalStabilizer _stabilizer;
+
+        private Color32[] _pixelBuffer;
+        private Color32[] _workerFullPixels;
+        private byte[] _rgbWorkBuffer;
+        private int _procW;
+        private int _procH;
+        private float _lastDispatchTime;
+        private bool _isReady;
+
+        // Estado compartido con el hilo trabajador
+        private volatile bool _isAnalyzing;
+        private readonly object _resultLock = new object();
+        private bool _hasNewWorkerResult;
+        private PlateRecognitionResult _pendingWorkerResult;
+
+        // Historial de matrículas vistas en la sesión
+        private readonly Dictionary<string, PlateHistoryEntry> _plateHistory =
+            new Dictionary<string, PlateHistoryEntry>();
+        private string _activeTrackPlate = string.Empty;
+
+        // Referencias UI
+        private RawImage _previewImage;
+        private RectTransform _plateReticle;
+        private CanvasGroup _reticleGroup;
+        private TextMeshProUGUI _plateValueText;
+        private TextMeshProUGUI _confidenceStatusText;
+        private Image _confidenceFillBar;
+        private Image _confidenceGlowBar;
+        private TextMeshProUGUI _imagesCheckedText;
+        private Image _radialRingFill;
+        private TextMeshProUGUI _historyText;
+
+        // Estado visual suavizado
+        private bool _hasActiveOverlay;
+        private Rect _targetRect;
+        private Rect _currentRect;
+        private float _targetConfFill;
+        private float _displayedConfFill;
+        private float _targetRingFill;
+        private float _displayedRingFill;
+        private float _lastValidDetectionTime;
+
+        private static readonly Color MintAccent = new Color(0.10f, 0.90f, 0.61f, 1f);
+        private static readonly Color AmberAccent = new Color(0.98f, 0.76f, 0.22f, 1f);
+        private static readonly Color LabelMuted = new Color(1f, 1f, 1f, 0.56f);
+
+        private void Start()
+        {
+#if !UNITY_EDITOR && (UNITY_ANDROID || UNITY_IOS)
+            enabled = false;
+            return;
+#else
+            BuildCardUi();
+
+            string weightsPath = Path.Combine(Application.streamingAssetsPath, weightsFileName);
+            if (!File.Exists(weightsPath))
+            {
+                UpdateHudIdle("ERROR");
+                Debug.LogError($"[WebCamPlateTester] No se encontró {weightsPath}");
+                return;
+            }
+
+            _classifier = new HogSvmClassifier(File.ReadAllText(weightsPath));
+            _detector = new PlateZoneDetector(_classifier);
+            _stabilizer = new PlateTemporalStabilizer(2.0f, minVotesToConfirm, 1.15f);
+
+            _devices = WebCamTexture.devices;
+            if (_devices == null || _devices.Length == 0)
+            {
+                UpdateHudIdle("SIN CÁM");
+                return;
+            }
+
+            _currentDeviceIndex = PickPreferredCameraIndex(_devices);
+            StartCamera(_currentDeviceIndex);
+            _isReady = true;
+#endif
+        }
+
+        private int PickPreferredCameraIndex(WebCamDevice[] devices)
+        {
+            string[] keywords = { preferredCameraKeyword, "OBS Virtual Camera", "DroidCam", "OBS", "Virtual" };
+            foreach (string kw in keywords)
+            {
+                if (string.IsNullOrEmpty(kw)) continue;
+                for (int i = 0; i < devices.Length; i++)
+                {
+                    if (devices[i].name.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0)
+                        return i;
+                }
+            }
+            return 0;
+        }
+
+        private void StartCamera(int index)
+        {
+            if (_webCam != null)
+            {
+                _webCam.Stop();
+                Destroy(_webCam);
+            }
+
+            string camName = _devices[index].name;
+            _webCam = new WebCamTexture(camName);
+            _webCam.Play();
+
+            if (_previewImage != null)
+            {
+                _previewImage.texture = _webCam;
+                _previewImage.color = Color.white;
+            }
+
+            _pixelBuffer = null;
+            _stabilizer?.Reset();
+            _hasActiveOverlay = false;
+            UpdateHudIdle("---- ---");
+            Debug.Log($"[WebCamPlateTester] Usando cámara [{index}]: {camName}");
+        }
+
+        private void Update()
+        {
+            if (!_isReady || _webCam == null || !_webCam.isPlaying)
+                return;
+
+            ConsumeWorkerResult();
+            UpdateVisualAnimations();
+
+            if (_webCam.width < 64 || _webCam.height < 64)
+                return;
+
+            if (_previewImage != null)
+            {
+                float scaleY = _webCam.videoVerticallyMirrored ? -1f : 1f;
+                _previewImage.rectTransform.localScale = new Vector3(1f, scaleY, 1f);
+            }
+
+            if (!_isAnalyzing && Time.time - _lastDispatchTime >= analysisIntervalSeconds)
+            {
+                _lastDispatchTime = Time.time;
+                DispatchFrameAnalysis();
+            }
+        }
+
+        private void DispatchFrameAnalysis()
+        {
+            int srcW = _webCam.width;
+            int srcH = _webCam.height;
+
+            if (_pixelBuffer == null || _pixelBuffer.Length != srcW * srcH)
+            {
+                _pixelBuffer = new Color32[srcW * srcH];
+                _workerFullPixels = new Color32[srcW * srcH];
+                _procW = Mathf.Min(processingWidth, srcW);
+                _procH = Mathf.Max(1, Mathf.RoundToInt(srcH * (_procW / (float)srcW)));
+                _rgbWorkBuffer = new byte[_procW * _procH * 3];
+            }
+
+            _webCam.GetPixels32(_pixelBuffer);
+            Array.Copy(_pixelBuffer, _workerFullPixels, _pixelBuffer.Length);
+
+            bool mirrored = _webCam.videoVerticallyMirrored;
+            float stepX = srcW / (float)_procW;
+            float stepY = srcH / (float)_procH;
+
+            for (int y = 0; y < _procH; y++)
+            {
+                int srcY = Mathf.Clamp(Mathf.FloorToInt(y * stepY), 0, srcH - 1);
+                int unityRow = mirrored ? srcY : (srcH - 1 - srcY);
+                int srcRowBase = unityRow * srcW;
+                int dstRowBase = y * _procW * 3;
+
+                for (int x = 0; x < _procW; x++)
+                {
+                    int srcX = Mathf.Clamp(Mathf.FloorToInt(x * stepX), 0, srcW - 1);
+                    Color32 c = _pixelBuffer[srcRowBase + srcX];
+                    int dstIdx = dstRowBase + x * 3;
+                    _rgbWorkBuffer[dstIdx] = c.r;
+                    _rgbWorkBuffer[dstIdx + 1] = c.g;
+                    _rgbWorkBuffer[dstIdx + 2] = c.b;
+                }
+            }
+
+            int w = _procW;
+            int h = _procH;
+            int fullW = srcW;
+            int fullH = srcH;
+            bool strict = strictSpanishOnly;
+            float minConf = minConfidence;
+            _isAnalyzing = true;
+
+            Task.Run(() =>
+            {
+                try
+                {
+                    var detections = _detector.DetectAndReadMultiRes(
+                        _rgbWorkBuffer, w, h,
+                        _workerFullPixels, fullW, fullH, mirrored,
+                        true, strict, minConf
+                    );
+                    PlateRecognitionResult best = detections.Count > 0 ? detections[0] : null;
+                    lock (_resultLock)
+                    {
+                        _pendingWorkerResult = best;
+                        _hasNewWorkerResult = true;
+                    }
+                }
+                finally
+                {
+                    _isAnalyzing = false;
+                }
+            });
+        }
+
+        private void ConsumeWorkerResult()
+        {
+            PlateRecognitionResult latest;
+            lock (_resultLock)
+            {
+                if (!_hasNewWorkerResult)
+                    return;
+                latest = _pendingWorkerResult;
+                _hasNewWorkerResult = false;
+            }
+
+            bool hasStable = _stabilizer.Update(
+                latest,
+                Time.time,
+                out string stableText,
+                out float stableConf,
+                out Rect stableViewportRect
+            );
+
+            if (hasStable)
+            {
+                string formatted = HogSvmClassifier.FormatWithSpace(stableText);
+                _targetRect = stableViewportRect;
+                if (!_hasActiveOverlay)
+                    _currentRect = stableViewportRect;
+                _hasActiveOverlay = true;
+                if (latest != null)
+                    _lastValidDetectionTime = Time.time;
+
+                if (Time.time - _lastValidDetectionTime <= holdSecondsAfterLoss)
+                {
+                    if (_activeTrackPlate != stableText)
+                    {
+                        CommitActivePlateToHistory();
+                        _activeTrackPlate = stableText;
+                    }
+
+                    UpdateHudDetected(
+                        formatted,
+                        stableText,
+                        stableConf,
+                        _stabilizer.CurrentWinnerVotes,
+                        _stabilizer.TotalReadingsInTrack
+                    );
+                }
+                else
+                {
+                    CommitActivePlateToHistory();
+                    _hasActiveOverlay = false;
+                    UpdateHudIdle("---- ---");
+                }
+            }
+            else if (Time.time - _lastValidDetectionTime > holdSecondsAfterLoss)
+            {
+                CommitActivePlateToHistory();
+                _hasActiveOverlay = false;
+                UpdateHudIdle("---- ---");
+            }
+        }
+
+        private void CommitActivePlateToHistory()
+        {
+            if (string.IsNullOrEmpty(_activeTrackPlate))
+                return;
+
+            string nowStr = DateTime.Now.ToString("HH:mm");
+            if (_plateHistory.TryGetValue(_activeTrackPlate, out var entry))
+            {
+                entry.PreviousCount++;
+                entry.LastTimeFormatted = nowStr;
+                _plateHistory[_activeTrackPlate] = entry;
+            }
+            else
+            {
+                _plateHistory[_activeTrackPlate] = new PlateHistoryEntry
+                {
+                    PreviousCount = 1,
+                    LastTimeFormatted = nowStr
+                };
+            }
+            _activeTrackPlate = string.Empty;
+        }
+
+        private void UpdateVisualAnimations()
+        {
+            float k = 1f - Mathf.Exp(-10f * Time.deltaTime);
+            if (_confidenceFillBar != null)
+            {
+                _displayedConfFill = Mathf.Lerp(_displayedConfFill, _targetConfFill, k);
+                bool showFill = _displayedConfFill > 0.02f;
+                if (_confidenceFillBar.enabled != showFill)
+                    _confidenceFillBar.enabled = showFill;
+                if (_confidenceGlowBar != null && _confidenceGlowBar.enabled != showFill)
+                    _confidenceGlowBar.enabled = showFill;
+
+                if (showFill)
+                {
+                    float clamped = Mathf.Clamp01(_displayedConfFill);
+                    var rt = _confidenceFillBar.rectTransform;
+                    rt.anchorMin = Vector2.zero;
+                    rt.anchorMax = new Vector2(clamped, 1f);
+                    rt.offsetMin = Vector2.zero;
+                    rt.offsetMax = Vector2.zero;
+
+                    if (_confidenceGlowBar != null)
+                    {
+                        var grt = _confidenceGlowBar.rectTransform;
+                        grt.anchorMin = Vector2.zero;
+                        grt.anchorMax = new Vector2(clamped, 1f);
+                        grt.offsetMin = new Vector2(-6f, -7f);
+                        grt.offsetMax = new Vector2(6f, 7f);
+                    }
+                }
+            }
+            if (_radialRingFill != null)
+            {
+                _displayedRingFill = Mathf.Lerp(_displayedRingFill, _targetRingFill, k);
+                _radialRingFill.fillAmount = _displayedRingFill;
+            }
+
+            if (_plateReticle == null || _reticleGroup == null)
+                return;
+
+            float targetAlpha = _hasActiveOverlay ? 1f : 0f;
+            _reticleGroup.alpha = Mathf.MoveTowards(_reticleGroup.alpha, targetAlpha, Time.deltaTime * 8f);
+
+            if (_reticleGroup.alpha <= 0.01f)
+            {
+                if (_plateReticle.gameObject.activeSelf)
+                    _plateReticle.gameObject.SetActive(false);
+                return;
+            }
+
+            if (!_plateReticle.gameObject.activeSelf)
+                _plateReticle.gameObject.SetActive(true);
+
+            float t = 1f - Mathf.Exp(-boxSmoothSpeed * Time.deltaTime);
+            _currentRect = new Rect(
+                Mathf.Lerp(_currentRect.x, _targetRect.x, t),
+                Mathf.Lerp(_currentRect.y, _targetRect.y, t),
+                Mathf.Lerp(_currentRect.width, _targetRect.width, t),
+                Mathf.Lerp(_currentRect.height, _targetRect.height, t)
+            );
+
+            _plateReticle.anchorMin = new Vector2(_currentRect.xMin, _currentRect.yMin);
+            _plateReticle.anchorMax = new Vector2(_currentRect.xMax, _currentRect.yMax);
+            _plateReticle.offsetMin = new Vector2(-6f, -6f);
+            _plateReticle.offsetMax = new Vector2(6f, 6f);
+        }
+
+        private void UpdateHudDetected(string formattedPlate, string rawKey, float confidence, int winnerVotes, int totalReadings)
+        {
+            if (_plateValueText != null)
+            {
+                _plateValueText.text = formattedPlate;
+                _plateValueText.color = new Color(0.08f, 0.09f, 0.11f, 1f);
+            }
+
+            float pct = confidence * 100f;
+            string quality = pct >= 90f ? "ÓPTIMA" : (pct >= 80f ? "ALTA" : "MEDIA");
+            Color accent = pct >= 80f ? MintAccent : AmberAccent;
+
+            if (_confidenceStatusText != null)
+            {
+                _confidenceStatusText.text = string.Format(CultureInfo.InvariantCulture, "{0:0.0}% · {1}", pct, quality);
+                _confidenceStatusText.color = accent;
+            }
+            if (_confidenceFillBar != null)
+                _confidenceFillBar.color = pct >= 80f ? Color.white : AmberAccent;
+            if (_confidenceGlowBar != null)
+                _confidenceGlowBar.color = pct >= 80f ? new Color(0.10f, 0.94f, 0.65f, 0.42f) : new Color(0.98f, 0.76f, 0.22f, 0.35f);
+            _targetConfFill = Mathf.Clamp01(confidence);
+
+            if (_imagesCheckedText != null)
+                _imagesCheckedText.text = $"{winnerVotes} de {totalReadings}";
+            _targetRingFill = totalReadings > 0 ? Mathf.Clamp01(winnerVotes / (float)totalReadings) : 0f;
+
+            if (_historyText != null)
+            {
+                if (_plateHistory.TryGetValue(rawKey, out var hist))
+                {
+                    string plural = hist.PreviousCount == 1 ? "lectura previa" : "lecturas previas";
+                    _historyText.text = $"{hist.PreviousCount} {plural} · {hist.LastTimeFormatted}";
+                }
+                else
+                {
+                    _historyText.text = $"Primera lectura · {DateTime.Now:HH:mm}";
+                }
+            }
+        }
+
+        private void UpdateHudIdle(string placeholder)
+        {
+            if (_plateValueText != null)
+            {
+                _plateValueText.text = placeholder;
+                _plateValueText.color = new Color(0.15f, 0.16f, 0.18f, 0.35f);
+            }
+            if (_confidenceStatusText != null)
+            {
+                _confidenceStatusText.text = "—";
+                _confidenceStatusText.color = LabelMuted;
+            }
+            _targetConfFill = 0f;
+
+            if (_imagesCheckedText != null)
+                _imagesCheckedText.text = "0 de 0";
+            _targetRingFill = 0f;
+
+            if (_historyText != null)
+                _historyText.text = "Esperando matrícula...";
+        }
+
+        private void BuildCardUi()
+        {
+            TMP_FontAsset font = uiFont != null ? uiFont : TMP_Settings.defaultFontAsset;
+
+            Sprite cardSprite = CreateSmokedGlassCardSprite(256, 40f, 2f);
+            Sprite plateSprite = CreateSpanishPlateSprite(512, 116);
+            Sprite pillSprite = CreateSolidRoundedSprite(64, 30f);
+            Sprite gradientPillSprite = CreateGradientPillSprite(256, 32);
+            Sprite glowSprite = CreateSoftGlowSprite(128, 48);
+            Sprite ringSprite = CreateRingSprite(128, 12f);
+
+            var canvasGo = new GameObject("WebCamARPreviewCanvas");
+            var canvas = canvasGo.AddComponent<Canvas>();
+            canvas.renderMode = RenderMode.ScreenSpaceOverlay;
+            canvas.sortingOrder = 100;
+            var scaler = canvasGo.AddComponent<CanvasScaler>();
+            scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
+            scaler.referenceResolution = new Vector2(1280f, 720f);
+            scaler.matchWidthOrHeight = 0.5f;
+
+            // 1. Vídeo a pantalla completa
+            var rawGo = new GameObject("CameraFeed");
+            rawGo.transform.SetParent(canvasGo.transform, false);
+            _previewImage = rawGo.AddComponent<RawImage>();
+            _previewImage.color = Color.black;
+            StretchFull(_previewImage.rectTransform);
+
+            // 2. Retícula minimalista de esquinas sobre la matrícula
+            var reticleGo = new GameObject("PlateFocusReticle");
+            reticleGo.transform.SetParent(canvasGo.transform, false);
+            _plateReticle = reticleGo.AddComponent<RectTransform>();
+            _reticleGroup = reticleGo.AddComponent<CanvasGroup>();
+            _reticleGroup.alpha = 0f;
+            BuildCornerBrackets(reticleGo.transform, 14f, 2f, new Color(1f, 1f, 1f, 0.88f));
+            reticleGo.SetActive(false);
+
+            // 3. Tarjeta de cristal ahumado al margen izquierdo (idéntica al diseño objetivo)
+            var cardGo = new GameObject("PlateGlassCard");
+            cardGo.transform.SetParent(canvasGo.transform, false);
+            var cardImg = cardGo.AddComponent<Image>();
+            cardImg.sprite = cardSprite;
+            cardImg.type = Image.Type.Sliced;
+            cardImg.pixelsPerUnitMultiplier = 2f;
+            cardImg.color = Color.white;
+
+            var cardRt = cardImg.rectTransform;
+            cardRt.anchorMin = new Vector2(0f, 0.5f);
+            cardRt.anchorMax = new Vector2(0f, 0.5f);
+            cardRt.pivot = new Vector2(0f, 0.5f);
+            cardRt.sizeDelta = new Vector2(280f, 304f);
+            cardRt.anchoredPosition = new Vector2(24f, 0f);
+
+            // --- MATRÍCULA ESPAÑOLA REALISTA ---
+            var plateGo = new GameObject("SpanishPlateGraphic");
+            plateGo.transform.SetParent(cardGo.transform, false);
+            var plateImg = plateGo.AddComponent<Image>();
+            plateImg.sprite = plateSprite;
+            plateImg.color = Color.white;
+            var plateRt = plateImg.rectTransform;
+            plateRt.anchorMin = new Vector2(0.5f, 1f);
+            plateRt.anchorMax = new Vector2(0.5f, 1f);
+            plateRt.pivot = new Vector2(0.5f, 1f);
+            plateRt.sizeDelta = new Vector2(240f, 54f);
+            plateRt.anchoredPosition = new Vector2(0f, -20f);
+
+            // Letra 'E' en la banda azul izquierda
+            CreateTmpLabel(
+                plateGo.transform, font, "E", 13.5f, Color.white,
+                new Vector2(2f, -31f), new Vector2(24f, 18f),
+                FontStyles.Bold, TextAlignmentOptions.Center, 0f
+            );
+
+            // Texto de la matrícula sobre la zona blanca (negrita gruesa SDF tipo matrícula real)
+            _plateValueText = CreateTmpLabel(
+                plateGo.transform, font, "---- ---", 35f, new Color(0.06f, 0.07f, 0.09f, 0.35f),
+                new Vector2(28f, -2f), new Vector2(208f, 50f),
+                FontStyles.Bold, TextAlignmentOptions.Center, 1.5f
+            );
+            // Engrosamiento vectorial SDF real (FaceDilate) para que no se vea fino
+            var plateMat = new Material(_plateValueText.fontSharedMaterial);
+            plateMat.SetFloat(ShaderUtilities.ID_FaceDilate, 0.24f);
+            _plateValueText.fontMaterial = plateMat;
+
+            // Separador 1
+            CreateDivider(cardGo.transform, -90f);
+
+            // --- SECCIÓN CONFIANZA ---
+            CreateTmpLabel(
+                cardGo.transform, font, "CONFIANZA", 10.5f, LabelMuted,
+                new Vector2(20f, -104f), new Vector2(96f, 16f),
+                FontStyles.Normal, TextAlignmentOptions.MidlineLeft, 2.5f
+            );
+            _confidenceStatusText = CreateTmpLabel(
+                cardGo.transform, font, "—", 11.5f, MintAccent,
+                new Vector2(116f, -104f), new Vector2(144f, 16f),
+                FontStyles.Bold, TextAlignmentOptions.MidlineRight, 1f
+            );
+
+            var barTrackGo = new GameObject("ConfidenceTrack");
+            barTrackGo.transform.SetParent(cardGo.transform, false);
+            var barTrackImg = barTrackGo.AddComponent<Image>();
+            barTrackImg.sprite = pillSprite;
+            barTrackImg.type = Image.Type.Sliced;
+            barTrackImg.pixelsPerUnitMultiplier = 8f;
+            barTrackImg.color = new Color(1f, 1f, 1f, 0.14f);
+            var barTrackRt = barTrackImg.rectTransform;
+            barTrackRt.anchorMin = new Vector2(0f, 1f);
+            barTrackRt.anchorMax = new Vector2(0f, 1f);
+            barTrackRt.pivot = new Vector2(0f, 1f);
+            barTrackRt.anchoredPosition = new Vector2(20f, -128f);
+            barTrackRt.sizeDelta = new Vector2(240f, 8f);
+
+            // Halo luminoso suave bajo la barra de progreso
+            var barGlowGo = new GameObject("ConfidenceGlow");
+            barGlowGo.transform.SetParent(barTrackGo.transform, false);
+            _confidenceGlowBar = barGlowGo.AddComponent<Image>();
+            _confidenceGlowBar.sprite = glowSprite;
+            _confidenceGlowBar.type = Image.Type.Sliced;
+            _confidenceGlowBar.pixelsPerUnitMultiplier = 2f;
+            _confidenceGlowBar.color = new Color(0.10f, 0.94f, 0.65f, 0.42f);
+            _confidenceGlowBar.enabled = false;
+            StretchFull(_confidenceGlowBar.rectTransform);
+
+            var barFillGo = new GameObject("ConfidenceFill");
+            barFillGo.transform.SetParent(barTrackGo.transform, false);
+            _confidenceFillBar = barFillGo.AddComponent<Image>();
+            _confidenceFillBar.sprite = gradientPillSprite;
+            _confidenceFillBar.type = Image.Type.Sliced;
+            _confidenceFillBar.pixelsPerUnitMultiplier = 4f;
+            _confidenceFillBar.color = Color.white;
+            _confidenceFillBar.enabled = false;
+            StretchFull(_confidenceFillBar.rectTransform);
+
+            // Separador 2
+            CreateDivider(cardGo.transform, -154f);
+
+            // --- SECCIÓN IMÁGENES COTEJADAS + ANILLO RADIAL ---
+            CreateTmpLabel(
+                cardGo.transform, font, "IMÁGENES COTEJADAS", 10.5f, LabelMuted,
+                new Vector2(20f, -168f), new Vector2(180f, 16f),
+                FontStyles.Normal, TextAlignmentOptions.MidlineLeft, 2f
+            );
+            _imagesCheckedText = CreateTmpLabel(
+                cardGo.transform, font, "0 de 0", 18f, Color.white,
+                new Vector2(20f, -187f), new Vector2(170f, 24f),
+                FontStyles.Bold, TextAlignmentOptions.MidlineLeft, 0f
+            );
+
+            var ringTrackGo = new GameObject("RadialRingTrack");
+            ringTrackGo.transform.SetParent(cardGo.transform, false);
+            var ringTrackImg = ringTrackGo.AddComponent<Image>();
+            ringTrackImg.sprite = ringSprite;
+            ringTrackImg.color = new Color(1f, 1f, 1f, 0.15f);
+            var ringRt = ringTrackImg.rectTransform;
+            ringRt.anchorMin = new Vector2(1f, 1f);
+            ringRt.anchorMax = new Vector2(1f, 1f);
+            ringRt.pivot = new Vector2(1f, 1f);
+            ringRt.anchoredPosition = new Vector2(-22f, -172f);
+            ringRt.sizeDelta = new Vector2(36f, 36f);
+
+            var ringFillGo = new GameObject("RadialRingFill");
+            ringFillGo.transform.SetParent(ringTrackGo.transform, false);
+            _radialRingFill = ringFillGo.AddComponent<Image>();
+            _radialRingFill.sprite = ringSprite;
+            _radialRingFill.color = MintAccent;
+            _radialRingFill.type = Image.Type.Filled;
+            _radialRingFill.fillMethod = Image.FillMethod.Radial360;
+            _radialRingFill.fillOrigin = (int)Image.Origin360.Top;
+            _radialRingFill.fillClockwise = true;
+            _radialRingFill.fillAmount = 0f;
+            StretchFull(_radialRingFill.rectTransform);
+
+            // --- SECCIÓN HISTORIAL ---
+            CreateTmpLabel(
+                cardGo.transform, font, "HISTORIAL", 10.5f, LabelMuted,
+                new Vector2(20f, -234f), new Vector2(180f, 16f),
+                FontStyles.Normal, TextAlignmentOptions.MidlineLeft, 2.5f
+            );
+            _historyText = CreateTmpLabel(
+                cardGo.transform, font, "Esperando matrícula...", 15.5f, new Color(1f, 1f, 1f, 0.90f),
+                new Vector2(20f, -254f), new Vector2(240f, 22f),
+                FontStyles.Normal, TextAlignmentOptions.MidlineLeft, 0f
+            );
+        }
+
+        private static void CreateDivider(Transform parent, float yPos)
+        {
+            var go = new GameObject("Divider");
+            go.transform.SetParent(parent, false);
+            var img = go.AddComponent<Image>();
+            img.color = new Color(1f, 1f, 1f, 0.13f);
+            var rt = img.rectTransform;
+            rt.anchorMin = new Vector2(0f, 1f);
+            rt.anchorMax = new Vector2(0f, 1f);
+            rt.pivot = new Vector2(0f, 1f);
+            rt.anchoredPosition = new Vector2(20f, yPos);
+            rt.sizeDelta = new Vector2(240f, 1f);
+        }
+
+        private static void BuildCornerBrackets(Transform parent, float len, float thick, Color color)
+        {
+            CreateBracketPiece(parent, "TL_H", new Vector2(0f, 1f), new Vector2(0f, 1f), new Vector2(len, thick), color);
+            CreateBracketPiece(parent, "TL_V", new Vector2(0f, 1f), new Vector2(0f, 1f), new Vector2(thick, len), color);
+            CreateBracketPiece(parent, "TR_H", new Vector2(1f, 1f), new Vector2(1f, 1f), new Vector2(len, thick), color);
+            CreateBracketPiece(parent, "TR_V", new Vector2(1f, 1f), new Vector2(1f, 1f), new Vector2(thick, len), color);
+            CreateBracketPiece(parent, "BL_H", new Vector2(0f, 0f), new Vector2(0f, 0f), new Vector2(len, thick), color);
+            CreateBracketPiece(parent, "BL_V", new Vector2(0f, 0f), new Vector2(0f, 0f), new Vector2(thick, len), color);
+            CreateBracketPiece(parent, "BR_H", new Vector2(1f, 0f), new Vector2(1f, 0f), new Vector2(len, thick), color);
+            CreateBracketPiece(parent, "BR_V", new Vector2(1f, 0f), new Vector2(1f, 0f), new Vector2(thick, len), color);
+        }
+
+        private static void CreateBracketPiece(Transform parent, string name, Vector2 anchor, Vector2 pivot, Vector2 size, Color color)
+        {
+            var go = new GameObject(name);
+            go.transform.SetParent(parent, false);
+            var img = go.AddComponent<Image>();
+            img.color = color;
+            var rt = img.rectTransform;
+            rt.anchorMin = anchor;
+            rt.anchorMax = anchor;
+            rt.pivot = pivot;
+            rt.anchoredPosition = Vector2.zero;
+            rt.sizeDelta = size;
+        }
+
+        private static void StretchFull(RectTransform rt)
+        {
+            rt.anchorMin = Vector2.zero;
+            rt.anchorMax = Vector2.one;
+            rt.offsetMin = Vector2.zero;
+            rt.offsetMax = Vector2.zero;
+        }
+
+        private static TextMeshProUGUI CreateTmpLabel(
+            Transform parent,
+            TMP_FontAsset font,
+            string text,
+            float fontSize,
+            Color color,
+            Vector2 anchoredPos,
+            Vector2 size,
+            FontStyles style,
+            TextAlignmentOptions alignment,
+            float charSpacing)
+        {
+            var go = new GameObject("TMP_" + text);
+            go.transform.SetParent(parent, false);
+            var tmp = go.AddComponent<TextMeshProUGUI>();
+            if (font != null) tmp.font = font;
+            tmp.text = text;
+            tmp.fontSize = fontSize;
+            tmp.fontStyle = style;
+            tmp.color = color;
+            tmp.alignment = alignment;
+            tmp.characterSpacing = charSpacing;
+            tmp.textWrappingMode = TextWrappingModes.NoWrap;
+
+            var rt = tmp.rectTransform;
+            rt.anchorMin = new Vector2(0f, 1f);
+            rt.anchorMax = new Vector2(0f, 1f);
+            rt.pivot = new Vector2(0f, 1f);
+            rt.anchoredPosition = anchoredPos;
+            rt.sizeDelta = size;
+            return tmp;
+        }
+
+        /// <summary>
+        /// Tarjeta cristal oscuro ahumado (sin sombra exterior, borde 1px nítido).
+        /// </summary>
+        private static Sprite CreateSmokedGlassCardSprite(int size, float cornerRadius, float rimThickness)
+        {
+            var tex = new Texture2D(size, size, TextureFormat.RGBA32, false);
+            tex.wrapMode = TextureWrapMode.Clamp;
+            tex.filterMode = FilterMode.Bilinear;
+
+            float half = size * 0.5f;
+            float innerHalf = half - cornerRadius - 2f;
+            Color[] pixels = new Color[size * size];
+
+            for (int y = 0; y < size; y++)
+            {
+                float ny = y / (float)(size - 1);
+                for (int x = 0; x < size; x++)
+                {
+                    float dx = Mathf.Abs(x + 0.5f - half) - innerHalf;
+                    float dy = Mathf.Abs(y + 0.5f - half) - innerHalf;
+                    float dist = Mathf.Sqrt(Mathf.Max(dx, 0f) * Mathf.Max(dx, 0f) + Mathf.Max(dy, 0f) * Mathf.Max(dy, 0f))
+                               + Mathf.Min(Mathf.Max(dx, dy), 0f) - cornerRadius;
+
+                    float shapeAlpha = Mathf.Clamp01(0.5f - dist);
+                    if (shapeAlpha <= 0.001f)
+                    {
+                        pixels[y * size + x] = Color.clear;
+                        continue;
+                    }
+
+                    // Interior cristal ahumado oscuro translúcido (como tu captura de referencia)
+                    float baseR = 0.14f + ny * 0.04f;
+                    float baseG = 0.14f + ny * 0.04f;
+                    float baseB = 0.15f + ny * 0.04f;
+                    float baseA = 0.56f;
+
+                    float rim = Mathf.Clamp01(1f - Mathf.Abs(dist + rimThickness * 0.5f) / (rimThickness * 0.65f));
+                    float r = Mathf.Lerp(baseR, 1f, rim * 0.42f);
+                    float g = Mathf.Lerp(baseG, 1f, rim * 0.42f);
+                    float b = Mathf.Lerp(baseB, 1f, rim * 0.42f);
+                    float a = Mathf.Clamp01(Mathf.Lerp(baseA, 0.36f + baseA * 0.6f, rim)) * shapeAlpha;
+
+                    pixels[y * size + x] = new Color(r, g, b, a);
+                }
+            }
+
+            tex.SetPixels(pixels);
+            tex.Apply();
+
+            int border = Mathf.CeilToInt(cornerRadius + 6f);
+            return Sprite.Create(tex, new Rect(0, 0, size, size), new Vector2(0.5f, 0.5f), 100f, 0,
+                SpriteMeshType.FullRect, new Vector4(border, border, border, border));
+        }
+
+        /// <summary>
+        /// Genera el gráfico nítido de matrícula española: borde redondeado plateado,
+        /// banda azul europea (#003399) con las 12 estrellas amarillas en círculo y fondo blanco.
+        /// </summary>
+        private static Sprite CreateSpanishPlateSprite(int width, int height)
+        {
+            var tex = new Texture2D(width, height, TextureFormat.RGBA32, false);
+            tex.wrapMode = TextureWrapMode.Clamp;
+            tex.filterMode = FilterMode.Bilinear;
+
+            float radius = 16f;
+            float halfW = width * 0.5f;
+            float halfH = height * 0.5f;
+            float innerW = halfW - radius - 1f;
+            float innerH = halfH - radius - 1f;
+            int blueWidth = Mathf.RoundToInt(width * 0.115f);
+
+            // Centro del círculo de 12 estrellas europeas (parte superior de la banda azul)
+            Vector2 starsCenter = new Vector2(blueWidth * 0.52f, height * 0.68f);
+            float starsOrbitR = blueWidth * 0.28f;
+            Vector2[] starPos = new Vector2[12];
+            for (int k = 0; k < 12; k++)
+            {
+                float ang = k * (Mathf.PI * 2f / 12f);
+                starPos[k] = starsCenter + new Vector2(Mathf.Cos(ang) * starsOrbitR, Mathf.Sin(ang) * starsOrbitR);
+            }
+
+            Color euBlue = new Color(0.03f, 0.22f, 0.62f, 1f);
+            Color starGold = new Color(1f, 0.84f, 0.15f, 1f);
+            Color plateWhite = new Color(0.95f, 0.96f, 0.97f, 1f);
+            Color rimSilver = new Color(0.76f, 0.78f, 0.82f, 1f);
+
+            Color[] pixels = new Color[width * height];
+
+            for (int y = 0; y < height; y++)
+            {
+                for (int x = 0; x < width; x++)
+                {
+                    float dx = Mathf.Abs(x + 0.5f - halfW) - innerW;
+                    float dy = Mathf.Abs(y + 0.5f - halfH) - innerH;
+                    float dist = Mathf.Sqrt(Mathf.Max(dx, 0f) * Mathf.Max(dx, 0f) + Mathf.Max(dy, 0f) * Mathf.Max(dy, 0f))
+                               + Mathf.Min(Mathf.Max(dx, dy), 0f) - radius;
+
+                    float alpha = Mathf.Clamp01(0.5f - dist);
+                    if (alpha <= 0.001f)
+                    {
+                        pixels[y * width + x] = Color.clear;
+                        continue;
+                    }
+
+                    Color col = (x < blueWidth) ? euBlue : plateWhite;
+
+                    // 12 estrellas doradas en círculo
+                    if (x < blueWidth && y > height * 0.42f)
+                    {
+                        for (int k = 0; k < 12; k++)
+                        {
+                            float dStar = Vector2.Distance(new Vector2(x + 0.5f, y + 0.5f), starPos[k]);
+                            if (dStar < 2.2f)
+                            {
+                                float blend = Mathf.Clamp01(2.2f - dStar);
+                                col = Color.Lerp(col, starGold, blend);
+                                break;
+                            }
+                        }
+                    }
+
+                    // Marco fino exterior plateado
+                    float rim = Mathf.Clamp01(1f - Mathf.Abs(dist + 1.5f) / 1.5f);
+                    col = Color.Lerp(col, rimSilver, rim * 0.75f);
+                    col.a = alpha;
+                    pixels[y * width + x] = col;
+                }
+            }
+
+            tex.SetPixels(pixels);
+            tex.Apply();
+            return Sprite.Create(tex, new Rect(0, 0, width, height), new Vector2(0.5f, 0.5f), 100f);
+        }
+
+        private static Sprite CreateRingSprite(int size, float thickness)
+        {
+            var tex = new Texture2D(size, size, TextureFormat.RGBA32, false);
+            tex.wrapMode = TextureWrapMode.Clamp;
+            tex.filterMode = FilterMode.Bilinear;
+
+            float half = size * 0.5f;
+            float outerR = half - 2f;
+            float innerR = outerR - thickness;
+            Color[] pixels = new Color[size * size];
+
+            for (int y = 0; y < size; y++)
+            {
+                for (int x = 0; x < size; x++)
+                {
+                    float d = Mathf.Sqrt((x + 0.5f - half) * (x + 0.5f - half) + (y + 0.5f - half) * (y + 0.5f - half));
+                    float aOut = Mathf.Clamp01(outerR - d + 0.5f);
+                    float aIn = Mathf.Clamp01(d - innerR + 0.5f);
+                    pixels[y * size + x] = new Color(1f, 1f, 1f, aOut * aIn);
+                }
+            }
+
+            tex.SetPixels(pixels);
+            tex.Apply();
+            return Sprite.Create(tex, new Rect(0, 0, size, size), new Vector2(0.5f, 0.5f), 100f);
+        }
+
+        private static Sprite CreateGradientPillSprite(int width, int height)
+        {
+            var tex = new Texture2D(width, height, TextureFormat.RGBA32, false);
+            tex.wrapMode = TextureWrapMode.Clamp;
+            tex.filterMode = FilterMode.Bilinear;
+
+            float radius = height * 0.5f - 0.5f;
+            float halfW = width * 0.5f;
+            float halfH = height * 0.5f;
+            float innerW = halfW - radius - 0.5f;
+            float innerH = halfH - radius - 0.5f;
+
+            Color leftCol = new Color(0.05f, 0.78f, 0.68f, 1f);
+            Color rightCol = new Color(0.26f, 0.98f, 0.68f, 1f);
+            Color[] pixels = new Color[width * height];
+
+            for (int y = 0; y < height; y++)
+            {
+                float ny = y / (float)(height - 1);
+                float topHighlight = Mathf.Pow(ny, 2.2f) * 0.18f;
+                for (int x = 0; x < width; x++)
+                {
+                    float nx = x / (float)(width - 1);
+                    float dx = Mathf.Abs(x + 0.5f - halfW) - innerW;
+                    float dy = Mathf.Abs(y + 0.5f - halfH) - innerH;
+                    float dist = Mathf.Sqrt(Mathf.Max(dx, 0f) * Mathf.Max(dx, 0f) + Mathf.Max(dy, 0f) * Mathf.Max(dy, 0f))
+                               + Mathf.Min(Mathf.Max(dx, dy), 0f) - radius;
+                    float a = Mathf.Clamp01(0.5f - dist);
+                    Color c = Color.Lerp(leftCol, rightCol, nx);
+                    c.r = Mathf.Clamp01(c.r + topHighlight);
+                    c.g = Mathf.Clamp01(c.g + topHighlight);
+                    c.b = Mathf.Clamp01(c.b + topHighlight);
+                    c.a = a;
+                    pixels[y * width + x] = c;
+                }
+            }
+
+            tex.SetPixels(pixels);
+            tex.Apply();
+            int b = Mathf.CeilToInt(radius + 1f);
+            return Sprite.Create(tex, new Rect(0, 0, width, height), new Vector2(0.5f, 0.5f), 100f, 0,
+                SpriteMeshType.FullRect, new Vector4(b, 0, b, 0));
+        }
+
+        private static Sprite CreateSoftGlowSprite(int width, int height)
+        {
+            var tex = new Texture2D(width, height, TextureFormat.RGBA32, false);
+            tex.wrapMode = TextureWrapMode.Clamp;
+            tex.filterMode = FilterMode.Bilinear;
+
+            float halfW = width * 0.5f;
+            float halfH = height * 0.5f;
+            float coreW = halfW - height * 0.5f;
+            Color[] pixels = new Color[width * height];
+
+            for (int y = 0; y < height; y++)
+            {
+                for (int x = 0; x < width; x++)
+                {
+                    float dx = Mathf.Max(0f, Mathf.Abs(x + 0.5f - halfW) - coreW);
+                    float dy = Mathf.Abs(y + 0.5f - halfH);
+                    float d = Mathf.Sqrt(dx * dx + dy * dy) / halfH;
+                    float a = Mathf.Pow(Mathf.Clamp01(1f - d), 2.2f);
+                    pixels[y * width + x] = new Color(1f, 1f, 1f, a);
+                }
+            }
+
+            tex.SetPixels(pixels);
+            tex.Apply();
+            int bx = height / 2;
+            return Sprite.Create(tex, new Rect(0, 0, width, height), new Vector2(0.5f, 0.5f), 100f, 0,
+                SpriteMeshType.FullRect, new Vector4(bx, 0, bx, 0));
+        }
+
+        private static Sprite CreateSolidRoundedSprite(int size, float radius)
+        {
+            var tex = new Texture2D(size, size, TextureFormat.RGBA32, false);
+            tex.wrapMode = TextureWrapMode.Clamp;
+            tex.filterMode = FilterMode.Bilinear;
+            float half = size * 0.5f;
+            float innerHalf = half - radius - 1f;
+            Color[] pixels = new Color[size * size];
+            for (int y = 0; y < size; y++)
+            {
+                for (int x = 0; x < size; x++)
+                {
+                    float dx = Mathf.Abs(x + 0.5f - half) - innerHalf;
+                    float dy = Mathf.Abs(y + 0.5f - half) - innerHalf;
+                    float dist = Mathf.Sqrt(Mathf.Max(dx, 0f) * Mathf.Max(dx, 0f) + Mathf.Max(dy, 0f) * Mathf.Max(dy, 0f))
+                               + Mathf.Min(Mathf.Max(dx, dy), 0f) - radius;
+                    pixels[y * size + x] = new Color(1f, 1f, 1f, Mathf.Clamp01(0.5f - dist));
+                }
+            }
+            tex.SetPixels(pixels);
+            tex.Apply();
+            int b = Mathf.CeilToInt(radius + 2f);
+            return Sprite.Create(tex, new Rect(0, 0, size, size), new Vector2(0.5f, 0.5f), 100f, 0,
+                SpriteMeshType.FullRect, new Vector4(b, b, b, b));
+        }
+
+        private void OnDestroy()
+        {
+            if (_webCam != null)
+            {
+                _webCam.Stop();
+                Destroy(_webCam);
+            }
+        }
+    }
+}
