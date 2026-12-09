@@ -33,6 +33,7 @@ namespace ProyectoRAIA.LicensePlateAR
         private bool _hasTrack;
         private float _lastDetectionTime;
         private int _totalReadingsInTrack;
+        private int _consecutiveDifferentPlateCount;
 
         public int CurrentWinnerVotes =>
             !string.IsNullOrEmpty(_currentWinner) && _accumulators.TryGetValue(_currentWinner, out var acc)
@@ -70,6 +71,25 @@ namespace ProyectoRAIA.LicensePlateAR
                 if (_hasTrack && IsLikelyDifferentVehicle(latest))
                 {
                     Reset();
+                }
+
+                // Si recibimos 2 lecturas seguidas muy distintas al ganador actual (>= 3 caracteres distintos),
+                // es otra matrícula en el mismo sitio (ej. cambio rápido de foto/coche) -> reinicio inmediato.
+                if (_hasTrack && !string.IsNullOrEmpty(_currentWinner))
+                {
+                    int diffs = HammingDistance(_currentWinner, latest.Text);
+                    if (diffs >= 3)
+                    {
+                        _consecutiveDifferentPlateCount++;
+                        if (_consecutiveDifferentPlateCount >= 2)
+                        {
+                            Reset();
+                        }
+                    }
+                    else
+                    {
+                        _consecutiveDifferentPlateCount = 0;
+                    }
                 }
 
                 _lastDetectionTime = currentTime;
@@ -197,6 +217,7 @@ namespace ProyectoRAIA.LicensePlateAR
             _currentWinner = string.Empty;
             _hasTrack = false;
             _totalReadingsInTrack = 0;
+            _consecutiveDifferentPlateCount = 0;
         }
     }
 }

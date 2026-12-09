@@ -80,6 +80,9 @@ namespace ProyectoRAIA.LicensePlateAR
         private Image _confidenceGlowBar;
         private TextMeshProUGUI _imagesCheckedText;
         private Image _radialRingFill;
+        private Image _radialRingGlow;
+        private Image _ringStartCap;
+        private Image _ringEndCap;
         private TextMeshProUGUI _historyText;
 
         // Estado visual suavizado
@@ -114,7 +117,7 @@ namespace ProyectoRAIA.LicensePlateAR
 
             _classifier = new HogSvmClassifier(File.ReadAllText(weightsPath));
             _detector = new PlateZoneDetector(_classifier);
-            _stabilizer = new PlateTemporalStabilizer(2.0f, minVotesToConfirm, 1.15f);
+            _stabilizer = new PlateTemporalStabilizer(1.0f, minVotesToConfirm, 1.15f);
 
             _devices = WebCamTexture.devices;
             if (_devices == null || _devices.Length == 0)
@@ -381,6 +384,25 @@ namespace ProyectoRAIA.LicensePlateAR
             {
                 _displayedRingFill = Mathf.Lerp(_displayedRingFill, _targetRingFill, k);
                 _radialRingFill.fillAmount = _displayedRingFill;
+                if (_radialRingGlow != null)
+                    _radialRingGlow.fillAmount = _displayedRingFill;
+
+                bool showCaps = _displayedRingFill > 0.01f && _displayedRingFill < 0.995f;
+                if (_ringStartCap != null)
+                    _ringStartCap.enabled = showCaps;
+                if (_ringEndCap != null)
+                {
+                    _ringEndCap.enabled = showCaps;
+                    if (showCaps)
+                    {
+                        const float orbitR = 15.75f; // (56 / 128) * 36
+                        float rad = _displayedRingFill * Mathf.PI * 2f;
+                        _ringEndCap.rectTransform.anchoredPosition = new Vector2(
+                            Mathf.Sin(rad) * orbitR,
+                            Mathf.Cos(rad) * orbitR
+                        );
+                    }
+                }
             }
 
             if (_plateReticle == null || _reticleGroup == null)
@@ -486,6 +508,8 @@ namespace ProyectoRAIA.LicensePlateAR
             Sprite gradientPillSprite = CreateGradientPillSprite(256, 32);
             Sprite glowSprite = CreateSoftGlowSprite(128, 48);
             Sprite ringSprite = CreateRingSprite(128, 12f);
+            Sprite ringGlowSprite = CreateRingGlowSprite(160, 12f, 13f);
+            Sprite capCircleSprite = CreateCircleSprite(32);
 
             var canvasGo = new GameObject("WebCamARPreviewCanvas");
             var canvas = canvasGo.AddComponent<Canvas>();
@@ -636,6 +660,23 @@ namespace ProyectoRAIA.LicensePlateAR
             ringRt.anchoredPosition = new Vector2(-22f, -172f);
             ringRt.sizeDelta = new Vector2(36f, 36f);
 
+            // Halo luminoso suave sincronizado con el anillo radial 360°
+            var ringGlowGo = new GameObject("RadialRingGlow");
+            ringGlowGo.transform.SetParent(ringTrackGo.transform, false);
+            _radialRingGlow = ringGlowGo.AddComponent<Image>();
+            _radialRingGlow.sprite = ringGlowSprite;
+            _radialRingGlow.color = new Color(0.10f, 0.94f, 0.65f, 0.22f);
+            _radialRingGlow.type = Image.Type.Filled;
+            _radialRingGlow.fillMethod = Image.FillMethod.Radial360;
+            _radialRingGlow.fillOrigin = (int)Image.Origin360.Top;
+            _radialRingGlow.fillClockwise = true;
+            _radialRingGlow.fillAmount = 0f;
+            var ringGlowRt = _radialRingGlow.rectTransform;
+            ringGlowRt.anchorMin = Vector2.zero;
+            ringGlowRt.anchorMax = Vector2.one;
+            ringGlowRt.offsetMin = new Vector2(-4f, -4f);
+            ringGlowRt.offsetMax = new Vector2(4f, 4f);
+
             var ringFillGo = new GameObject("RadialRingFill");
             ringFillGo.transform.SetParent(ringTrackGo.transform, false);
             _radialRingFill = ringFillGo.AddComponent<Image>();
@@ -647,6 +688,11 @@ namespace ProyectoRAIA.LicensePlateAR
             _radialRingFill.fillClockwise = true;
             _radialRingFill.fillAmount = 0f;
             StretchFull(_radialRingFill.rectTransform);
+
+            // Puntas redondeadas estilo Apple Watch en inicio y fin del arco verde
+            const float capDiameter = 3.45f; // (12 / 128) * 36
+            _ringStartCap = CreateRingCap(ringTrackGo.transform, "RingStartCap", capCircleSprite, capDiameter, new Vector2(0f, 15.75f));
+            _ringEndCap = CreateRingCap(ringTrackGo.transform, "RingEndCap", capCircleSprite, capDiameter, new Vector2(0f, 15.75f));
 
             // --- SECCIÓN HISTORIAL ---
             CreateTmpLabel(
@@ -874,6 +920,68 @@ namespace ProyectoRAIA.LicensePlateAR
             tex.SetPixels(pixels);
             tex.Apply();
             return Sprite.Create(tex, new Rect(0, 0, width, height), new Vector2(0.5f, 0.5f), 100f);
+        }
+
+        private static Image CreateRingCap(Transform parent, string name, Sprite circleSprite, float diameter, Vector2 pos)
+        {
+            var go = new GameObject(name);
+            go.transform.SetParent(parent, false);
+            var img = go.AddComponent<Image>();
+            img.sprite = circleSprite;
+            img.color = MintAccent;
+            img.enabled = false;
+            var rt = img.rectTransform;
+            rt.anchorMin = new Vector2(0.5f, 0.5f);
+            rt.anchorMax = new Vector2(0.5f, 0.5f);
+            rt.pivot = new Vector2(0.5f, 0.5f);
+            rt.sizeDelta = new Vector2(diameter, diameter);
+            rt.anchoredPosition = pos;
+            return img;
+        }
+
+        private static Sprite CreateCircleSprite(int size)
+        {
+            var tex = new Texture2D(size, size, TextureFormat.RGBA32, false);
+            float half = size * 0.5f;
+            float r = half - 1.5f;
+            Color[] pixels = new Color[size * size];
+            for (int y = 0; y < size; y++)
+            {
+                for (int x = 0; x < size; x++)
+                {
+                    float d = Mathf.Sqrt((x + 0.5f - half) * (x + 0.5f - half) + (y + 0.5f - half) * (y + 0.5f - half));
+                    pixels[y * size + x] = new Color(1f, 1f, 1f, Mathf.Clamp01(r - d + 0.5f));
+                }
+            }
+            tex.SetPixels(pixels);
+            tex.Apply();
+            return Sprite.Create(tex, new Rect(0, 0, size, size), new Vector2(0.5f, 0.5f), 100f);
+        }
+
+        private static Sprite CreateRingGlowSprite(int size, float coreThickness, float glowSpread)
+        {
+            var tex = new Texture2D(size, size, TextureFormat.RGBA32, false);
+            tex.wrapMode = TextureWrapMode.Clamp;
+            tex.filterMode = FilterMode.Bilinear;
+
+            float half = size * 0.5f;
+            float midR = half - glowSpread - coreThickness * 0.5f;
+            Color[] pixels = new Color[size * size];
+
+            for (int y = 0; y < size; y++)
+            {
+                for (int x = 0; x < size; x++)
+                {
+                    float d = Mathf.Sqrt((x + 0.5f - half) * (x + 0.5f - half) + (y + 0.5f - half) * (y + 0.5f - half));
+                    float distFromRing = Mathf.Max(0f, Mathf.Abs(d - midR) - coreThickness * 0.35f);
+                    float a = Mathf.Pow(Mathf.Clamp01(1f - distFromRing / glowSpread), 3.0f);
+                    pixels[y * size + x] = new Color(1f, 1f, 1f, a);
+                }
+            }
+
+            tex.SetPixels(pixels);
+            tex.Apply();
+            return Sprite.Create(tex, new Rect(0, 0, size, size), new Vector2(0.5f, 0.5f), 100f);
         }
 
         private static Sprite CreateRingSprite(int size, float thickness)
