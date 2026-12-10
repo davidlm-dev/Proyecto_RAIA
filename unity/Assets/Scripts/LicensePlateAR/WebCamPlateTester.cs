@@ -35,6 +35,16 @@ namespace ProyectoRAIA.LicensePlateAR
         [SerializeField] private bool strictSpanishOnly = true;
         [SerializeField] private float minConfidence = 0.62f;
 
+        [Header("Vehículo (YOLO COCO + Ollama Marca/Color)")]
+        [Tooltip("Arrastra Assets/Models/yolov8n_coco.onnx para recortar el coche exacto antes de enviarlo a Ollama.")]
+        [SerializeField] private ModelAsset vehicleYoloModelAsset;
+        [SerializeField] private bool enableOllamaVehicleInfo = true;
+        [SerializeField] private string ollamaEndpoint = "http://127.0.0.1:11434/api/generate";
+        [SerializeField] private string ollamaModel = "qwen2.5vl:7b";
+        [SerializeField] private int minVotesBeforeOllama = 3;
+        [Tooltip("Segundos que se recuerda marca/color antes de volver a verificar (ideal para control de barrera anti-clonación).")]
+        [SerializeField] private float vehicleCacheTtlSeconds = 300f;
+
         [Header("Interfaz")]
         [SerializeField] private TMP_FontAsset uiFont;
 
@@ -55,6 +65,8 @@ namespace ProyectoRAIA.LicensePlateAR
         private HogSvmClassifier _classifier;
         private PlateZoneDetector _detector;
         private YoloPlateDetectorUnity _yoloDetector;
+        private YoloVehicleDetectorUnity _vehicleDetector;
+        private OllamaVehicleIdentifier _ollamaIdentifier;
         private PlateTemporalStabilizer _stabilizer;
 
         private Color32[] _pixelBuffer;
@@ -97,6 +109,9 @@ namespace ProyectoRAIA.LicensePlateAR
         private Image _radialRingGlow;
         private Image _ringStartCap;
         private Image _ringEndCap;
+        private Image _vehicleColorDot;
+        private Image _vehicleColorDotRing;
+        private TextMeshProUGUI _vehicleInfoText;
         private TextMeshProUGUI _historyText;
 
         // Estado visual suavizado
@@ -112,7 +127,7 @@ namespace ProyectoRAIA.LicensePlateAR
         private float _lastValidDetectionTime;
 
         private static readonly Vector2 CompactCardSize = new Vector2(236f, 54f);
-        private static readonly Vector2 ExpandedCardSize = new Vector2(280f, 304f);
+        private static readonly Vector2 ExpandedCardSize = new Vector2(280f, 366f);
 
         private static readonly Color MintAccent = new Color(0.10f, 0.90f, 0.61f, 1f);
         private static readonly Color AmberAccent = new Color(0.98f, 0.76f, 0.22f, 1f);
@@ -141,6 +156,12 @@ namespace ProyectoRAIA.LicensePlateAR
                 _yoloDetector = new YoloPlateDetectorUnity(yoloModelAsset, yoloBackend);
                 Debug.Log("[WebCamPlateTester] YOLOv8n ONNX activo para localización de matrículas + HOG/SVM para OCR.");
             }
+            if (vehicleYoloModelAsset != null)
+            {
+                _vehicleDetector = new YoloVehicleDetectorUnity(vehicleYoloModelAsset, yoloBackend);
+                Debug.Log("[WebCamPlateTester] YOLOv8n COCO activo para recorte de vehículos.");
+            }
+            _ollamaIdentifier = new OllamaVehicleIdentifier(vehicleCacheTtlSeconds);
             _stabilizer = new PlateTemporalStabilizer(1.50f, minVotesToConfirm, 1.15f);
 
             _devices = WebCamTexture.devices;
@@ -737,6 +758,8 @@ namespace ProyectoRAIA.LicensePlateAR
                 _imagesCheckedText.text = $"{winnerVotes} de {totalReadings}";
             _targetRingFill = totalReadings > 0 ? Mathf.Clamp01(winnerVotes / (float)totalReadings) : 0f;
 
+            UpdateVehicleInfoRow(rawKey, winnerVotes);
+
             if (_historyText != null)
             {
                 if (_plateHistory.TryGetValue(rawKey, out var hist))
@@ -748,6 +771,83 @@ namespace ProyectoRAIA.LicensePlateAR
                 {
                     _historyText.text = $"Primera lectura · {DateTime.Now:HH:mm}";
                 }
+            }
+        }
+
+        private void UpdateVehicleInfoRow(string plateKey, int winnerVotes)
+        {
+            if (_vehicleInfoText == null || _ollamaIdentifier == null)
+                return;
+
+            if (!enableOllamaVehicleInfo)
+            {
+                SetVehicleUi("Desactivado", new Color(1f, 1f, 1f, 0.25f), false);
+                return;
+            }
+
+            if (_ollamaIdentifier.TryGetCached(plateKey, out var cached))
+            {
+                SetVehicleUi($"{cached.Brand} · {cached.ColorName}", cached.SwatchColor, true);
+                return;
+            }
+
+            if (_ollamaIdentifier.IsQueryInFlight(plateKey))
+            {
+                SetVehicleUi("Identificando...", new Color(1f, 1f, 1f, 0.35f), false);
+                return;
+            }
+
+            if (winnerVotes < minVotesBeforeOllama)
+            {
+                SetVehicleUi("Confirmando...", new Color(1f, 1f, 1f, 0.28f), false);
+                return;
+            }
+
+            if (_webCam == null || !_webCam.isPlaying || _pixelBuffer == null)
+                return;
+
+            // Recortamos el coche exacto (1 sola vez por matrícula) y consultamos a Ollama en segundo plano
+            int srcW = _webCam.width;
+            int srcH = _webCam.height;
+            bool mirrored = _webCam.videoVerticallyMirrored;
+            byte[] vehicleJpeg = _vehicleDetector != null
+                ? _vehicleDetector.CropVehicleJpegForPlate(_webCam, _pixelBuffer, srcW, srcH, mirrored, _targetRect, 512)
+                : YoloVehicleDetectorUnity.CropGeometricFallbackJpeg(_pixelBuffer, srcW, srcH, mirrored, _targetRect, 512);
+
+            SetVehicleUi("Identificando...", new Color(1f, 1f, 1f, 0.35f), false);
+            _ollamaIdentifier.RequestIdentification(
+                this,
+                plateKey,
+                vehicleJpeg,
+                ollamaEndpoint,
+                ollamaModel,
+                (returnedPlate, info) =>
+                {
+                    if (_activeTrackPlate != returnedPlate)
+                        return;
+                    if (info.IsValid)
+                        SetVehicleUi($"{info.Brand} · {info.ColorName}", info.SwatchColor, true);
+                    else
+                        SetVehicleUi("Ollama sin conexión", new Color(1f, 1f, 1f, 0.25f), false);
+                }
+            );
+        }
+
+        private void SetVehicleUi(string text, Color dotColor, bool showColorSwatch)
+        {
+            if (_vehicleInfoText != null)
+            {
+                _vehicleInfoText.text = text;
+                _vehicleInfoText.color = showColorSwatch ? Color.white : new Color(1f, 1f, 1f, 0.60f);
+            }
+            if (_vehicleColorDot != null)
+            {
+                _vehicleColorDot.color = dotColor;
+                _vehicleColorDot.enabled = showColorSwatch;
+            }
+            if (_vehicleColorDotRing != null)
+            {
+                _vehicleColorDotRing.enabled = showColorSwatch;
             }
         }
 
@@ -1009,15 +1109,56 @@ namespace ProyectoRAIA.LicensePlateAR
             _ringStartCap = CreateRingCap(ringTrackGo.transform, "RingStartCap", capCircleSprite, capDiameter, new Vector2(0f, 15.75f));
             _ringEndCap = CreateRingCap(ringTrackGo.transform, "RingEndCap", capCircleSprite, capDiameter, new Vector2(0f, 15.75f));
 
+            // Separador 3
+            CreateDivider(expandedGo.transform, -226f);
+
+            // --- SECCIÓN VEHÍCULO (YOLO COCO + OLLAMA MARCA Y COLOR) ---
+            CreateTmpLabel(
+                expandedGo.transform, font, "VEHÍCULO", 10.5f, LabelMuted,
+                new Vector2(20f, -240f), new Vector2(180f, 16f),
+                FontStyles.Normal, TextAlignmentOptions.MidlineLeft, 2.5f
+            );
+
+            var swatchRingGo = new GameObject("VehicleColorRing");
+            swatchRingGo.transform.SetParent(expandedGo.transform, false);
+            _vehicleColorDotRing = swatchRingGo.AddComponent<Image>();
+            _vehicleColorDotRing.sprite = capCircleSprite;
+            _vehicleColorDotRing.color = new Color(1f, 1f, 1f, 0.65f);
+            _vehicleColorDotRing.enabled = false;
+            var ringSwatchRt = _vehicleColorDotRing.rectTransform;
+            ringSwatchRt.anchorMin = new Vector2(0f, 1f);
+            ringSwatchRt.anchorMax = new Vector2(0f, 1f);
+            ringSwatchRt.pivot = new Vector2(0f, 1f);
+            ringSwatchRt.anchoredPosition = new Vector2(20f, -263f);
+            ringSwatchRt.sizeDelta = new Vector2(14f, 14f);
+
+            var swatchDotGo = new GameObject("VehicleColorDot");
+            swatchDotGo.transform.SetParent(swatchRingGo.transform, false);
+            _vehicleColorDot = swatchDotGo.AddComponent<Image>();
+            _vehicleColorDot.sprite = capCircleSprite;
+            _vehicleColorDot.color = Color.white;
+            _vehicleColorDot.enabled = false;
+            var dotSwatchRt = _vehicleColorDot.rectTransform;
+            dotSwatchRt.anchorMin = Vector2.zero;
+            dotSwatchRt.anchorMax = Vector2.one;
+            dotSwatchRt.offsetMin = new Vector2(2f, 2f);
+            dotSwatchRt.offsetMax = new Vector2(-2f, -2f);
+
+            _vehicleInfoText = CreateTmpLabel(
+                expandedGo.transform, font, "Identificando...", 15.5f, new Color(1f, 1f, 1f, 0.60f),
+                new Vector2(42f, -258f), new Vector2(218f, 24f),
+                FontStyles.Bold, TextAlignmentOptions.MidlineLeft, 1.0f
+            );
+
             // --- SECCIÓN HISTORIAL ---
             CreateTmpLabel(
                 expandedGo.transform, font, "HISTORIAL", 10.5f, LabelMuted,
-                new Vector2(20f, -234f), new Vector2(180f, 16f),
+                new Vector2(20f, -296f), new Vector2(180f, 16f),
                 FontStyles.Normal, TextAlignmentOptions.MidlineLeft, 2.5f
             );
             _historyText = CreateTmpLabel(
                 expandedGo.transform, font, "Esperando matrícula...", 14.5f, new Color(1f, 1f, 1f, 0.88f),
-                new Vector2(20f, -254f), new Vector2(240f, 22f),
+                new Vector2(20f, -316f), new Vector2(240f, 22f),
                 FontStyles.Normal, TextAlignmentOptions.MidlineLeft, 2.2f
             );
         }
@@ -1429,6 +1570,7 @@ namespace ProyectoRAIA.LicensePlateAR
         private void OnDestroy()
         {
             _yoloDetector?.Dispose();
+            _vehicleDetector?.Dispose();
             if (_webCam != null)
             {
                 _webCam.Stop();

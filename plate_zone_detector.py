@@ -353,11 +353,11 @@ def _strip_left_blue_band(plate_bgr: np.ndarray) -> tuple[np.ndarray, int]:
     luma = 0.299 * r + 0.587 * g + 0.114 * b
 
     blue_mask = (b > 75) & (b > r * 1.65) & (b > g * 1.20) & (r < 85) & (luma < 140)
-    inspect_w = max(8, int(w * 0.22))
+    inspect_w = max(8, int(w * 0.25))
     col_blue_ratio = blue_mask[:, :inspect_w].mean(axis=0)
-    blue_cols = np.flatnonzero(col_blue_ratio > 0.30)
-    if len(blue_cols) >= 3 and blue_cols[0] < int(w * 0.08):
-        cut_x = min(int(blue_cols[-1]) + 3, int(w * 0.24))
+    blue_cols = np.flatnonzero(col_blue_ratio > 0.28)
+    if len(blue_cols) >= 3 and blue_cols[0] < int(w * 0.14):
+        cut_x = min(int(blue_cols[-1]) + 3, int(w * 0.26))
         return plate_bgr[:, cut_x:], cut_x
     return plate_bgr, 0
 
