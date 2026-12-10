@@ -204,9 +204,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Demo de detección de zonas y OCR de matrículas.")
     parser.add_argument("--image", type=Path, default=None, help="Ruta a una foto para analizar.")
     parser.add_argument("--webcam", action="store_true", help="Ejecutar en tiempo real con webcam.")
+    parser.add_argument("--classic", action="store_true", help="Usar detector clásico en vez de YOLOv8n ONNX.")
     args = parser.parse_args()
 
-    recognizer = LicensePlateRecognizer()
+    recognizer = LicensePlateRecognizer(use_yolo=not args.classic)
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
     if args.webcam:

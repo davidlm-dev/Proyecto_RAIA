@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using System.Threading.Tasks;
 using TMPro;
+using Unity.InferenceEngine;
 using UnityEngine;
 using UnityEngine.UI;
 
@@ -22,20 +23,24 @@ namespace ProyectoRAIA.LicensePlateAR
         [Tooltip("Palabra clave para priorizar la cámara virtual (ej. OBS Virtual Camera, DroidCam).")]
         [SerializeField] private string preferredCameraKeyword = "OBS Virtual Camera";
         [SerializeField] private int processingWidth = 640;
-        [SerializeField] private float analysisIntervalSeconds = 0.08f;
+        [SerializeField] private float activeAnalysisInterval = 0.08f;
+        [SerializeField] private float idleOrLockedInterval = 0.22f;
 
-        [Header("Reconocimiento (Matrícula española NNNN LLL)")]
+        [Header("Reconocimiento (YOLOv8n + HOG/SVM español NNNN LLL)")]
+        [Tooltip("Arrastra Assets/Models/license_plate_yolo.onnx para localizar matrículas con YOLO (si se deja vacío usa el detector clásico).")]
+        [SerializeField] private ModelAsset yoloModelAsset;
+        [SerializeField] private BackendType yoloBackend = BackendType.GPUCompute;
         [SerializeField] private string weightsFileName = "plate_svm_weights.json";
         [SerializeField] private int minVotesToConfirm = 2;
         [SerializeField] private bool strictSpanishOnly = true;
-        [SerializeField] private float minConfidence = 0.74f;
+        [SerializeField] private float minConfidence = 0.62f;
 
         [Header("Interfaz")]
         [SerializeField] private TMP_FontAsset uiFont;
 
         [Header("Suavizado visual")]
         [SerializeField] private float boxSmoothSpeed = 14f;
-        [SerializeField] private float holdSecondsAfterLoss = 0.45f;
+        [SerializeField] private float holdSecondsAfterLoss = 1.35f;
 
         private struct PlateHistoryEntry
         {
@@ -49,6 +54,7 @@ namespace ProyectoRAIA.LicensePlateAR
 
         private HogSvmClassifier _classifier;
         private PlateZoneDetector _detector;
+        private YoloPlateDetectorUnity _yoloDetector;
         private PlateTemporalStabilizer _stabilizer;
 
         private Color32[] _pixelBuffer;
@@ -64,6 +70,9 @@ namespace ProyectoRAIA.LicensePlateAR
         private readonly object _resultLock = new object();
         private bool _hasNewWorkerResult;
         private PlateRecognitionResult _pendingWorkerResult;
+        private bool _hasYoloPresence;
+        private Rect _lastYoloViewportRect;
+        private float _lastYoloSeenTime;
 
         // Historial de matrículas vistas en la sesión
         private readonly Dictionary<string, PlateHistoryEntry> _plateHistory =
@@ -74,6 +83,11 @@ namespace ProyectoRAIA.LicensePlateAR
         private RawImage _previewImage;
         private RectTransform _plateReticle;
         private CanvasGroup _reticleGroup;
+        private RectTransform _cardRect;
+        private CanvasGroup _idleGroup;
+        private CanvasGroup _expandedGroup;
+        private TextMeshProUGUI _idleStatusText;
+        private Image _idlePulseDot;
         private TextMeshProUGUI _plateValueText;
         private TextMeshProUGUI _confidenceStatusText;
         private Image _confidenceFillBar;
@@ -87,6 +101,8 @@ namespace ProyectoRAIA.LicensePlateAR
 
         // Estado visual suavizado
         private bool _hasActiveOverlay;
+        private bool _isCardExpanded;
+        private string _idleBaseMessage = "Esperando matrícula";
         private Rect _targetRect;
         private Rect _currentRect;
         private float _targetConfFill;
@@ -94,6 +110,9 @@ namespace ProyectoRAIA.LicensePlateAR
         private float _targetRingFill;
         private float _displayedRingFill;
         private float _lastValidDetectionTime;
+
+        private static readonly Vector2 CompactCardSize = new Vector2(236f, 54f);
+        private static readonly Vector2 ExpandedCardSize = new Vector2(280f, 304f);
 
         private static readonly Color MintAccent = new Color(0.10f, 0.90f, 0.61f, 1f);
         private static readonly Color AmberAccent = new Color(0.98f, 0.76f, 0.22f, 1f);
@@ -117,7 +136,12 @@ namespace ProyectoRAIA.LicensePlateAR
 
             _classifier = new HogSvmClassifier(File.ReadAllText(weightsPath));
             _detector = new PlateZoneDetector(_classifier);
-            _stabilizer = new PlateTemporalStabilizer(1.0f, minVotesToConfirm, 1.15f);
+            if (yoloModelAsset != null)
+            {
+                _yoloDetector = new YoloPlateDetectorUnity(yoloModelAsset, yoloBackend);
+                Debug.Log("[WebCamPlateTester] YOLOv8n ONNX activo para localización de matrículas + HOG/SVM para OCR.");
+            }
+            _stabilizer = new PlateTemporalStabilizer(1.50f, minVotesToConfirm, 1.15f);
 
             _devices = WebCamTexture.devices;
             if (_devices == null || _devices.Length == 0)
@@ -189,17 +213,187 @@ namespace ProyectoRAIA.LicensePlateAR
                 _previewImage.rectTransform.localScale = new Vector3(1f, scaleY, 1f);
             }
 
-            if (!_isAnalyzing && Time.time - _lastDispatchTime >= analysisIntervalSeconds)
+            // 1. Si hay inferencia YOLO asíncrona en GPU, recogemos resultado sin bloquear el Main Thread
+            if (_yoloDetector != null && _yoloDetector.TryCollectAsyncBoxes(out var yoloBoxes))
+            {
+                HandleYoloBoxesReady(yoloBoxes);
+            }
+
+            // 2. Frecuencia adaptativa: rápida (0.08s) al confirmar/mover, relajada (0.22s) en reposo o ya consolidada
+            bool isLockedAndSteady = _isCardExpanded && _stabilizer != null && _stabilizer.CurrentWinnerVotes >= 8;
+            bool isLongIdle = !_isCardExpanded && (Time.time - _lastValidDetectionTime) > 1.5f;
+            float targetInterval = (isLockedAndSteady || isLongIdle) ? idleOrLockedInterval : activeAnalysisInterval;
+
+            bool yoloBusy = _yoloDetector != null && _yoloDetector.IsAsyncBusy;
+            if (!_isAnalyzing && !yoloBusy && Time.time - _lastDispatchTime >= targetInterval)
             {
                 _lastDispatchTime = Time.time;
                 DispatchFrameAnalysis();
             }
         }
 
+        private void HandleYoloBoxesReady(System.Collections.Generic.List<(IntRect box, float confidence)> yoloBoxes)
+        {
+            if (yoloBoxes == null || yoloBoxes.Count == 0)
+            {
+                _hasYoloPresence = false;
+                lock (_resultLock)
+                {
+                    _pendingWorkerResult = null;
+                    _hasNewWorkerResult = true;
+                }
+                return;
+            }
+
+            int srcW = _webCam.width;
+            int srcH = _webCam.height;
+            bool mirrored = _webCam.videoVerticallyMirrored;
+
+            if (_pixelBuffer == null || _pixelBuffer.Length != srcW * srcH)
+            {
+                _pixelBuffer = new Color32[srcW * srcH];
+                _workerFullPixels = new Color32[srcW * srcH];
+            }
+
+            // Solo leemos píxeles de CPU cuando YOLO confirma que realmente hay matrícula (ahorra CPU en vacío)
+            _webCam.GetPixels32(_pixelBuffer);
+            Array.Copy(_pixelBuffer, _workerFullPixels, _pixelBuffer.Length);
+
+            // Selección estable de objetivo cuando hay varias matrículas en pantalla:
+            // si ya estamos siguiendo una, nos quedamos con la caja más cercana a ella;
+            // si no, elegimos la más cercana al centro de la cámara (la que el usuario apunta).
+            bool hasLockedTarget = _isCardExpanded && !string.IsNullOrEmpty(_activeTrackPlate);
+            Vector2 trackedCenter = _targetRect.center;
+            string trackedPlateKey = _activeTrackPlate;
+
+            Rect selectedYoloRect = SelectTargetYoloRect(yoloBoxes, srcW, srcH, hasLockedTarget, trackedCenter);
+            _lastYoloViewportRect = selectedYoloRect;
+            _hasYoloPresence = true;
+            _lastYoloSeenTime = Time.time;
+
+            int fullW = srcW;
+            int fullH = srcH;
+            bool strict = strictSpanishOnly;
+            float minConf = minConfidence;
+            _isAnalyzing = true;
+
+            Task.Run(() =>
+            {
+                try
+                {
+                    var detections = _detector.ReadFromYoloBoxes(
+                        yoloBoxes, _workerFullPixels, fullW, fullH, mirrored,
+                        true, strict, minConf
+                    );
+                    PlateRecognitionResult best = SelectTargetDetection(
+                        detections, hasLockedTarget, trackedCenter, trackedPlateKey
+                    );
+                    lock (_resultLock)
+                    {
+                        _pendingWorkerResult = best;
+                        _hasNewWorkerResult = true;
+                    }
+                }
+                finally
+                {
+                    _isAnalyzing = false;
+                }
+            });
+        }
+
+        private static Rect SelectTargetYoloRect(
+            System.Collections.Generic.List<(IntRect box, float confidence)> yoloBoxes,
+            int srcW,
+            int srcH,
+            bool hasLockedTarget,
+            Vector2 trackedCenter)
+        {
+            Vector2 anchor = hasLockedTarget ? trackedCenter : new Vector2(0.5f, 0.5f);
+            Rect bestRect = default;
+            float bestDist = float.MaxValue;
+
+            for (int i = 0; i < yoloBoxes.Count; i++)
+            {
+                IntRect b = yoloBoxes[i].box;
+                Rect vr = new Rect(
+                    b.X / (float)srcW,
+                    1f - (b.Bottom / (float)srcH),
+                    b.Width / (float)srcW,
+                    b.Height / (float)srcH
+                );
+                float d = Vector2.Distance(vr.center, anchor);
+                if (d < bestDist)
+                {
+                    bestDist = d;
+                    bestRect = vr;
+                }
+            }
+            return bestRect;
+        }
+
+        private static PlateRecognitionResult SelectTargetDetection(
+            System.Collections.Generic.List<PlateRecognitionResult> detections,
+            bool hasLockedTarget,
+            Vector2 trackedCenter,
+            string trackedPlateKey)
+        {
+            if (detections == null || detections.Count == 0)
+                return null;
+
+            // 1. Si ya seguimos una matrícula, SOLO aceptamos lecturas en su misma zona
+            // (así un segundo coche en el plano jamás roba el foco ni resetea el acumulador).
+            if (hasLockedTarget)
+            {
+                PlateRecognitionResult closest = null;
+                float bestDist = float.MaxValue;
+                for (int i = 0; i < detections.Count; i++)
+                {
+                    var det = detections[i];
+                    float d = Vector2.Distance(det.ViewportRect.center, trackedCenter);
+                    if (!string.IsNullOrEmpty(trackedPlateKey) && det.Text == trackedPlateKey && d < 0.30f)
+                        return det;
+                    if (d < bestDist)
+                    {
+                        bestDist = d;
+                        closest = det;
+                    }
+                }
+                return (closest != null && bestDist < 0.25f) ? closest : null;
+            }
+
+            if (detections.Count == 1)
+                return detections[0];
+
+            // 2. Sin objetivo fijado aún: elegimos la matrícula más cercana al centro de la cámara (donde apunta el usuario)
+            Vector2 screenCenter = new Vector2(0.5f, 0.5f);
+            PlateRecognitionResult bestCenter = detections[0];
+            float bestScore = float.NegativeInfinity;
+            for (int i = 0; i < detections.Count; i++)
+            {
+                var det = detections[i];
+                float distToCenter = Vector2.Distance(det.ViewportRect.center, screenCenter);
+                float score = det.Confidence - distToCenter * 0.85f;
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestCenter = det;
+                }
+            }
+            return bestCenter;
+        }
+
         private void DispatchFrameAnalysis()
         {
             int srcW = _webCam.width;
             int srcH = _webCam.height;
+            bool mirrored = _webCam.videoVerticallyMirrored;
+
+            // Ruta rápida: YOLOv8n 100% asíncrono en GPU (0 ms de espera en Main Thread)
+            if (_yoloDetector != null)
+            {
+                _yoloDetector.ScheduleAsync(_webCam, srcW, srcH, mirrored);
+                return;
+            }
 
             if (_pixelBuffer == null || _pixelBuffer.Length != srcW * srcH)
             {
@@ -213,7 +407,12 @@ namespace ProyectoRAIA.LicensePlateAR
             _webCam.GetPixels32(_pixelBuffer);
             Array.Copy(_pixelBuffer, _workerFullPixels, _pixelBuffer.Length);
 
-            bool mirrored = _webCam.videoVerticallyMirrored;
+            int fullW = srcW;
+            int fullH = srcH;
+            bool strict = strictSpanishOnly;
+            float minConf = minConfidence;
+
+            // Ruta clásica de respaldo si no se asigna modelo YOLO
             float stepX = srcW / (float)_procW;
             float stepY = srcH / (float)_procH;
 
@@ -237,10 +436,6 @@ namespace ProyectoRAIA.LicensePlateAR
 
             int w = _procW;
             int h = _procH;
-            int fullW = srcW;
-            int fullH = srcH;
-            bool strict = strictSpanishOnly;
-            float minConf = minConfidence;
             _isAnalyzing = true;
 
             Task.Run(() =>
@@ -285,13 +480,31 @@ namespace ProyectoRAIA.LicensePlateAR
                 out Rect stableViewportRect
             );
 
+            // Si YOLO sigue viendo la matrícula en la misma zona aunque un frame borroso
+            // no haya dado lectura OCR completa, mantenemos la tarjeta fija y seguimos moviendo la retícula.
+            bool yoloStillTrackingSamePlate =
+                _yoloDetector != null &&
+                _hasYoloPresence &&
+                !string.IsNullOrEmpty(_activeTrackPlate) &&
+                (Time.time - _lastYoloSeenTime) <= 0.65f &&
+                Vector2.Distance(_targetRect.center, _lastYoloViewportRect.center) < 0.28f;
+
+            if (yoloStillTrackingSamePlate && latest == null)
+            {
+                _stabilizer.KeepAlive(Time.time);
+                _lastValidDetectionTime = Time.time;
+                _targetRect = _lastYoloViewportRect;
+                _hasActiveOverlay = true;
+                if (!hasStable)
+                    return;
+            }
+
             if (hasStable)
             {
                 string formatted = HogSvmClassifier.FormatWithSpace(stableText);
-                _targetRect = stableViewportRect;
+                _targetRect = latest != null ? stableViewportRect : (yoloStillTrackingSamePlate ? _lastYoloViewportRect : stableViewportRect);
                 if (!_hasActiveOverlay)
-                    _currentRect = stableViewportRect;
-                _hasActiveOverlay = true;
+                    _currentRect = _targetRect;
                 if (latest != null)
                     _lastValidDetectionTime = Time.time;
 
@@ -299,9 +512,23 @@ namespace ProyectoRAIA.LicensePlateAR
                 {
                     if (_activeTrackPlate != stableText)
                     {
-                        CommitActivePlateToHistory();
+                        // Si solo cambió 1-2 letras por mejora del consenso sobre el MISMO coche,
+                        // actualizamos el texto sin reiniciar el barrido ni ensuciar el historial.
+                        bool isSamePlateRefinement =
+                            !string.IsNullOrEmpty(_activeTrackPlate) &&
+                            CountCharDiffs(_activeTrackPlate, stableText) <= 2;
+
+                        if (!isSamePlateRefinement)
+                        {
+                            CommitActivePlateToHistory();
+                            _displayedConfFill = 0f;
+                            _displayedRingFill = 0f;
+                        }
                         _activeTrackPlate = stableText;
                     }
+
+                    // La retícula sigue activa mientras haya lectura reciente o YOLO siga fijado en la placa
+                    _hasActiveOverlay = yoloStillTrackingSamePlate || (Time.time - _lastValidDetectionTime) <= 0.50f;
 
                     UpdateHudDetected(
                         formatted,
@@ -318,12 +545,22 @@ namespace ProyectoRAIA.LicensePlateAR
                     UpdateHudIdle("---- ---");
                 }
             }
-            else if (Time.time - _lastValidDetectionTime > holdSecondsAfterLoss)
+            else if (!yoloStillTrackingSamePlate && Time.time - _lastValidDetectionTime > holdSecondsAfterLoss)
             {
                 CommitActivePlateToHistory();
                 _hasActiveOverlay = false;
                 UpdateHudIdle("---- ---");
             }
+        }
+
+        private static int CountCharDiffs(string a, string b)
+        {
+            if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b) || a.Length != b.Length)
+                return 7;
+            int diffs = 0;
+            for (int i = 0; i < a.Length; i++)
+                if (a[i] != b[i]) diffs++;
+            return diffs;
         }
 
         private void CommitActivePlateToHistory()
@@ -351,7 +588,42 @@ namespace ProyectoRAIA.LicensePlateAR
 
         private void UpdateVisualAnimations()
         {
-            float k = 1f - Mathf.Exp(-10f * Time.deltaTime);
+            // Crecimiento suave y elegante para la barra de confianza y el anillo radial
+            float k = 1f - Mathf.Exp(-3.2f * Time.deltaTime);
+
+            // Animación fluida estilo Dynamic Island (colapsada <-> expandida)
+            if (_cardRect != null)
+            {
+                Vector2 targetSize = _isCardExpanded ? ExpandedCardSize : CompactCardSize;
+                _cardRect.sizeDelta = Vector2.Lerp(_cardRect.sizeDelta, targetSize, 1f - Mathf.Exp(-5.5f * Time.deltaTime));
+            }
+            if (_idleGroup != null)
+            {
+                float targetIdleAlpha = _isCardExpanded ? 0f : 1f;
+                _idleGroup.alpha = Mathf.MoveTowards(_idleGroup.alpha, targetIdleAlpha, Time.deltaTime * 4.5f);
+            }
+            if (_expandedGroup != null)
+            {
+                float targetExpAlpha = _isCardExpanded ? 1f : 0f;
+                _expandedGroup.alpha = Mathf.MoveTowards(_expandedGroup.alpha, targetExpAlpha, Time.deltaTime * 3.5f);
+            }
+
+            // Puntos suspensivos dinámicos + pulso sutil cuando está esperando matrícula
+            if (!_isCardExpanded)
+            {
+                if (_idleStatusText != null)
+                {
+                    int dotCount = ((int)(Time.time / 0.42f)) % 4;
+                    string dots = dotCount == 0 ? "" : (dotCount == 1 ? "." : (dotCount == 2 ? ".." : "..."));
+                    _idleStatusText.text = _idleBaseMessage + dots;
+                }
+                if (_idlePulseDot != null)
+                {
+                    float pulse = 0.42f + 0.48f * (0.5f + 0.5f * Mathf.Sin(Time.time * 3.4f));
+                    _idlePulseDot.color = new Color(MintAccent.r, MintAccent.g, MintAccent.b, pulse);
+                }
+            }
+
             if (_confidenceFillBar != null)
             {
                 _displayedConfFill = Mathf.Lerp(_displayedConfFill, _targetConfFill, k);
@@ -382,7 +654,8 @@ namespace ProyectoRAIA.LicensePlateAR
             }
             if (_radialRingFill != null)
             {
-                _displayedRingFill = Mathf.Lerp(_displayedRingFill, _targetRingFill, k);
+                float ringK = 1f - Mathf.Exp(-2.2f * Time.deltaTime);
+                _displayedRingFill = Mathf.Lerp(_displayedRingFill, _targetRingFill, ringK);
                 _radialRingFill.fillAmount = _displayedRingFill;
                 if (_radialRingGlow != null)
                     _radialRingGlow.fillAmount = _displayedRingFill;
@@ -437,6 +710,8 @@ namespace ProyectoRAIA.LicensePlateAR
 
         private void UpdateHudDetected(string formattedPlate, string rawKey, float confidence, int winnerVotes, int totalReadings)
         {
+            _isCardExpanded = true;
+
             if (_plateValueText != null)
             {
                 _plateValueText.text = formattedPlate;
@@ -478,24 +753,13 @@ namespace ProyectoRAIA.LicensePlateAR
 
         private void UpdateHudIdle(string placeholder)
         {
-            if (_plateValueText != null)
-            {
-                _plateValueText.text = placeholder;
-                _plateValueText.color = new Color(0.15f, 0.16f, 0.18f, 0.35f);
-            }
-            if (_confidenceStatusText != null)
-            {
-                _confidenceStatusText.text = "—";
-                _confidenceStatusText.color = LabelMuted;
-            }
+            _isCardExpanded = false;
+            _idleBaseMessage = (placeholder == "ERROR" || placeholder == "SIN CÁM")
+                ? placeholder
+                : "Esperando matrícula";
+
             _targetConfFill = 0f;
-
-            if (_imagesCheckedText != null)
-                _imagesCheckedText.text = "0 de 0";
             _targetRingFill = 0f;
-
-            if (_historyText != null)
-                _historyText.text = "Esperando matrícula...";
         }
 
         private void BuildCardUi()
@@ -536,7 +800,7 @@ namespace ProyectoRAIA.LicensePlateAR
             BuildCornerBrackets(reticleGo.transform, 14f, 2f, new Color(1f, 1f, 1f, 0.88f));
             reticleGo.SetActive(false);
 
-            // 3. Tarjeta de cristal ahumado al margen izquierdo (idéntica al diseño objetivo)
+            // 3. Tarjeta de cristal ahumado al margen izquierdo (colapsa a cápsula en espera, se expande al detectar)
             var cardGo = new GameObject("PlateGlassCard");
             cardGo.transform.SetParent(canvasGo.transform, false);
             var cardImg = cardGo.AddComponent<Image>();
@@ -544,17 +808,68 @@ namespace ProyectoRAIA.LicensePlateAR
             cardImg.type = Image.Type.Sliced;
             cardImg.pixelsPerUnitMultiplier = 2f;
             cardImg.color = Color.white;
+            cardGo.AddComponent<RectMask2D>();
 
-            var cardRt = cardImg.rectTransform;
-            cardRt.anchorMin = new Vector2(0f, 0.5f);
-            cardRt.anchorMax = new Vector2(0f, 0.5f);
-            cardRt.pivot = new Vector2(0f, 0.5f);
-            cardRt.sizeDelta = new Vector2(280f, 304f);
-            cardRt.anchoredPosition = new Vector2(24f, 0f);
+            _cardRect = cardImg.rectTransform;
+            _cardRect.anchorMin = new Vector2(0f, 0.5f);
+            _cardRect.anchorMax = new Vector2(0f, 0.5f);
+            _cardRect.pivot = new Vector2(0f, 0.5f);
+            _cardRect.sizeDelta = CompactCardSize;
+            _cardRect.anchoredPosition = new Vector2(24f, 0f);
+
+            // --- CONTENIDO COMPACTO (ESPERANDO MATRÍCULA...) ---
+            var idleGo = new GameObject("IdleContent");
+            idleGo.transform.SetParent(cardGo.transform, false);
+            _idleGroup = idleGo.AddComponent<CanvasGroup>();
+            _idleGroup.alpha = 1f;
+            StretchFull(idleGo.AddComponent<RectTransform>());
+
+            var dotGo = new GameObject("IdlePulseDot");
+            dotGo.transform.SetParent(idleGo.transform, false);
+            _idlePulseDot = dotGo.AddComponent<Image>();
+            _idlePulseDot.sprite = capCircleSprite;
+            _idlePulseDot.color = MintAccent;
+            var dotRt = _idlePulseDot.rectTransform;
+            dotRt.anchorMin = new Vector2(0f, 0.5f);
+            dotRt.anchorMax = new Vector2(0f, 0.5f);
+            dotRt.pivot = new Vector2(0f, 0.5f);
+            dotRt.sizeDelta = new Vector2(9f, 9f);
+            dotRt.anchoredPosition = new Vector2(20f, 0f);
+
+            var idleTxtGo = new GameObject("IdleStatusText");
+            idleTxtGo.transform.SetParent(idleGo.transform, false);
+            _idleStatusText = idleTxtGo.AddComponent<TextMeshProUGUI>();
+            if (font != null) _idleStatusText.font = font;
+            _idleStatusText.text = "Esperando matrícula...";
+            _idleStatusText.fontSize = 15.5f;
+            _idleStatusText.fontStyle = FontStyles.Bold;
+            _idleStatusText.color = Color.white;
+            _idleStatusText.alignment = TextAlignmentOptions.MidlineLeft;
+            _idleStatusText.characterSpacing = 1.0f;
+            _idleStatusText.extraPadding = true;
+            _idleStatusText.textWrappingMode = TextWrappingModes.NoWrap;
+            var idleTxtRt = _idleStatusText.rectTransform;
+            idleTxtRt.anchorMin = new Vector2(0f, 0.5f);
+            idleTxtRt.anchorMax = new Vector2(1f, 0.5f);
+            idleTxtRt.pivot = new Vector2(0f, 0.5f);
+            idleTxtRt.offsetMin = new Vector2(38f, -14f);
+            idleTxtRt.offsetMax = new Vector2(-16f, 14f);
+
+            // --- CONTENIDO EXPANDIDO (FICHA COMPLETA) ---
+            var expandedGo = new GameObject("ExpandedContent");
+            expandedGo.transform.SetParent(cardGo.transform, false);
+            _expandedGroup = expandedGo.AddComponent<CanvasGroup>();
+            _expandedGroup.alpha = 0f;
+            var expRt = expandedGo.AddComponent<RectTransform>();
+            expRt.anchorMin = new Vector2(0f, 1f);
+            expRt.anchorMax = new Vector2(0f, 1f);
+            expRt.pivot = new Vector2(0f, 1f);
+            expRt.sizeDelta = ExpandedCardSize;
+            expRt.anchoredPosition = Vector2.zero;
 
             // --- MATRÍCULA ESPAÑOLA REALISTA ---
             var plateGo = new GameObject("SpanishPlateGraphic");
-            plateGo.transform.SetParent(cardGo.transform, false);
+            plateGo.transform.SetParent(expandedGo.transform, false);
             var plateImg = plateGo.AddComponent<Image>();
             plateImg.sprite = plateSprite;
             plateImg.color = Color.white;
@@ -584,22 +899,22 @@ namespace ProyectoRAIA.LicensePlateAR
             _plateValueText.fontMaterial = plateMat;
 
             // Separador 1
-            CreateDivider(cardGo.transform, -90f);
+            CreateDivider(expandedGo.transform, -90f);
 
             // --- SECCIÓN CONFIANZA ---
             CreateTmpLabel(
-                cardGo.transform, font, "CONFIANZA", 10.5f, LabelMuted,
+                expandedGo.transform, font, "CONFIANZA", 10.5f, LabelMuted,
                 new Vector2(20f, -104f), new Vector2(96f, 16f),
                 FontStyles.Normal, TextAlignmentOptions.MidlineLeft, 2.5f
             );
             _confidenceStatusText = CreateTmpLabel(
-                cardGo.transform, font, "—", 11.5f, MintAccent,
+                expandedGo.transform, font, "—", 11.5f, MintAccent,
                 new Vector2(116f, -104f), new Vector2(144f, 16f),
                 FontStyles.Bold, TextAlignmentOptions.MidlineRight, 1f
             );
 
             var barTrackGo = new GameObject("ConfidenceTrack");
-            barTrackGo.transform.SetParent(cardGo.transform, false);
+            barTrackGo.transform.SetParent(expandedGo.transform, false);
             var barTrackImg = barTrackGo.AddComponent<Image>();
             barTrackImg.sprite = pillSprite;
             barTrackImg.type = Image.Type.Sliced;
@@ -634,22 +949,22 @@ namespace ProyectoRAIA.LicensePlateAR
             StretchFull(_confidenceFillBar.rectTransform);
 
             // Separador 2
-            CreateDivider(cardGo.transform, -154f);
+            CreateDivider(expandedGo.transform, -154f);
 
             // --- SECCIÓN IMÁGENES COTEJADAS + ANILLO RADIAL ---
             CreateTmpLabel(
-                cardGo.transform, font, "IMÁGENES COTEJADAS", 10.5f, LabelMuted,
+                expandedGo.transform, font, "IMÁGENES COTEJADAS", 10.5f, LabelMuted,
                 new Vector2(20f, -168f), new Vector2(180f, 16f),
                 FontStyles.Normal, TextAlignmentOptions.MidlineLeft, 2f
             );
             _imagesCheckedText = CreateTmpLabel(
-                cardGo.transform, font, "0 de 0", 18f, Color.white,
+                expandedGo.transform, font, "0 de 0", 18f, Color.white,
                 new Vector2(20f, -187f), new Vector2(170f, 24f),
                 FontStyles.Bold, TextAlignmentOptions.MidlineLeft, 0f
             );
 
             var ringTrackGo = new GameObject("RadialRingTrack");
-            ringTrackGo.transform.SetParent(cardGo.transform, false);
+            ringTrackGo.transform.SetParent(expandedGo.transform, false);
             var ringTrackImg = ringTrackGo.AddComponent<Image>();
             ringTrackImg.sprite = ringSprite;
             ringTrackImg.color = new Color(1f, 1f, 1f, 0.15f);
@@ -696,14 +1011,14 @@ namespace ProyectoRAIA.LicensePlateAR
 
             // --- SECCIÓN HISTORIAL ---
             CreateTmpLabel(
-                cardGo.transform, font, "HISTORIAL", 10.5f, LabelMuted,
+                expandedGo.transform, font, "HISTORIAL", 10.5f, LabelMuted,
                 new Vector2(20f, -234f), new Vector2(180f, 16f),
                 FontStyles.Normal, TextAlignmentOptions.MidlineLeft, 2.5f
             );
             _historyText = CreateTmpLabel(
-                cardGo.transform, font, "Esperando matrícula...", 15.5f, new Color(1f, 1f, 1f, 0.90f),
+                expandedGo.transform, font, "Esperando matrícula...", 14.5f, new Color(1f, 1f, 1f, 0.88f),
                 new Vector2(20f, -254f), new Vector2(240f, 22f),
-                FontStyles.Normal, TextAlignmentOptions.MidlineLeft, 0f
+                FontStyles.Normal, TextAlignmentOptions.MidlineLeft, 2.2f
             );
         }
 
@@ -1113,6 +1428,7 @@ namespace ProyectoRAIA.LicensePlateAR
 
         private void OnDestroy()
         {
+            _yoloDetector?.Dispose();
             if (_webCam != null)
             {
                 _webCam.Stop();

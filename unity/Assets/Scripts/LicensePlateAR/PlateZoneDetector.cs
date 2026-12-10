@@ -303,6 +303,198 @@ namespace ProyectoRAIA.LicensePlateAR
         }
 
         /// <summary>
+        /// Lee matrículas directamente desde las cajas detectadas por YOLOv8n (coordenadas full-res),
+        /// refinando inclinaciones fuertes (±40°) y aplicando segmentación + HOG + SVM lineal.
+        /// </summary>
+        public List<PlateRecognitionResult> ReadFromYoloBoxes(
+            List<(IntRect box, float confidence)> yoloBoxes,
+            Color32[] fullResPixels,
+            int fullW,
+            int fullH,
+            bool fullResMirrored,
+            bool applySpanishFormat = true,
+            bool strictSpanishOnly = true,
+            float minConfidence = 0.68f)
+        {
+            var candidates = new List<(PlateQuad quad, string source)>(yoloBoxes.Count);
+            for (int i = 0; i < yoloBoxes.Count; i++)
+            {
+                PlateQuad quad = RefineYoloBoxToQuad(
+                    yoloBoxes[i].box, fullResPixels, fullW, fullH, fullResMirrored
+                );
+                candidates.Add((quad, "yolo"));
+            }
+
+            var scored = new List<(float score, PlateRecognitionResult result)>();
+            EvaluateCandidatesMultiRes(
+                candidates, fullW, fullH, fullResPixels, fullW, fullH, fullResMirrored,
+                applySpanishFormat, strictSpanishOnly, minConfidence, scored
+            );
+
+            // Si alguna caja YOLO no dio lectura válida al primer intento (ej. reflejo/borde oscuro),
+            // probamos un recorte ligeramente más ceñido (cuesta < 1 ms y multiplica las lecturas cotejadas).
+            if (scored.Count == 0 && yoloBoxes.Count > 0)
+            {
+                var tighter = new List<(PlateQuad quad, string source)>(yoloBoxes.Count);
+                for (int i = 0; i < yoloBoxes.Count; i++)
+                {
+                    IntRect b = yoloBoxes[i].box;
+                    int ix = Mathf.RoundToInt(b.Width * 0.03f);
+                    int iy = Mathf.RoundToInt(b.Height * 0.08f);
+                    if (b.Width - 2 * ix > 16 && b.Height - 2 * iy > 8)
+                    {
+                        IntRect shrunk = new IntRect(b.X + ix, b.Y + iy, b.Width - 2 * ix, b.Height - 2 * iy);
+                        tighter.Add((new PlateQuad(shrunk), "yolo"));
+                    }
+                }
+                if (tighter.Count > 0)
+                {
+                    EvaluateCandidatesMultiRes(
+                        tighter, fullW, fullH, fullResPixels, fullW, fullH, fullResMirrored,
+                        applySpanishFormat, strictSpanishOnly, minConfidence, scored
+                    );
+                }
+            }
+
+            return ApplyNms(scored);
+        }
+
+        /// <summary>
+        /// Si la caja de YOLO es casi cuadrada (matrícula inclinada como a 35°), ajusta el
+        /// paralelogramo blanco/claro dentro de la caja para enderezar la perspectiva antes del OCR.
+        /// </summary>
+        private PlateQuad RefineYoloBoxToQuad(
+            IntRect box,
+            Color32[] pixels,
+            int fullW,
+            int fullH,
+            bool mirrored)
+        {
+            PlateQuad fallback = new PlateQuad(box);
+            if (box.Width / (float)Mathf.Max(1, box.Height) > 2.2f)
+                return fallback;
+
+            int padX = Mathf.Max(4, Mathf.RoundToInt(box.Width * 0.08f));
+            int padY = Mathf.Max(4, Mathf.RoundToInt(box.Height * 0.10f));
+            int rx1 = Mathf.Max(0, box.X - padX);
+            int ry1 = Mathf.Max(0, box.Y - padY);
+            int rx2 = Mathf.Min(fullW, box.Right + padX);
+            int ry2 = Mathf.Min(fullH, box.Bottom + padY);
+            int rw = rx2 - rx1;
+            int rh = ry2 - ry1;
+            if (rw < 20 || rh < 10)
+                return fallback;
+
+            bool[] mask = new bool[rw * rh];
+            for (int y = 0; y < rh; y++)
+            {
+                int srcY = ry1 + y;
+                int uRow = (mirrored ? srcY : (fullH - 1 - srcY)) * fullW;
+                int mRow = y * rw;
+                for (int x = 0; x < rw; x++)
+                {
+                    Color32 c = pixels[uRow + rx1 + x];
+                    int g = (c.r * 77 + c.g * 150 + c.b * 29) >> 8;
+                    int maxC = c.r > c.g ? (c.r > c.b ? c.r : c.b) : (c.g > c.b ? c.g : c.b);
+                    int minC = c.r < c.g ? (c.r < c.b ? c.r : c.b) : (c.g < c.b ? c.g : c.b);
+                    bool neutral = g >= 95 && (maxC - minC) <= 90;
+                    bool coolNight = g >= 120 && c.b >= c.g && c.g >= c.r && c.r >= 70;
+                    if (neutral || coolNight)
+                        mask[mRow + x] = true;
+                }
+            }
+
+            // Buscamos el mayor componente brillante centrado dentro de la caja YOLO
+            bool[] vis = new bool[rw * rh];
+            int bestArea = 0;
+            int bestMinX = 0, bestMaxX = 0;
+            float bestMeanX = 0f, bestMeanY = 0f, bestSlope = 0f;
+
+            for (int y = 0; y < rh; y++)
+            {
+                int row = y * rw;
+                for (int x = 0; x < rw; x++)
+                {
+                    int idx = row + x;
+                    if (!mask[idx] || vis[idx]) continue;
+
+                    _bfsQueue.Clear();
+                    _bfsQueue.Enqueue(idx);
+                    vis[idx] = true;
+
+                    int minX = x, maxX = x, area = 0;
+                    double sumX = 0, sumY = 0, sumXX = 0, sumXY = 0;
+
+                    while (_bfsQueue.Count > 0)
+                    {
+                        int cur = _bfsQueue.Dequeue();
+                        int cy = cur / rw;
+                        int cx = cur - cy * rw;
+                        area++;
+                        sumX += cx; sumY += cy;
+                        sumXX += (double)cx * cx;
+                        sumXY += (double)cx * cy;
+                        if (cx < minX) minX = cx;
+                        if (cx > maxX) maxX = cx;
+
+                        for (int dy = -1; dy <= 1; dy++)
+                        {
+                            int ny = cy + dy;
+                            if (ny < 0 || ny >= rh) continue;
+                            int nRow = ny * rw;
+                            for (int dx = -1; dx <= 1; dx++)
+                            {
+                                if (dx == 0 && dy == 0) continue;
+                                int nx = cx + dx;
+                                if (nx < 0 || nx >= rw) continue;
+                                int ni = nRow + nx;
+                                if (mask[ni] && !vis[ni])
+                                {
+                                    vis[ni] = true;
+                                    _bfsQueue.Enqueue(ni);
+                                }
+                            }
+                        }
+                    }
+
+                    if (area > bestArea)
+                    {
+                        float mx = (float)(sumX / area);
+                        float my = (float)(sumY / area);
+                        // Evitamos saltar al parachoques blanco en el borde superior/inferior
+                        if (Mathf.Abs(my - rh * 0.5f) > rh * 0.25f)
+                            continue;
+                        double denom = sumXX - (sumX * sumX) / area;
+                        float slope = denom > 1.0 ? Mathf.Clamp((float)((sumXY - (sumX * sumY) / area) / denom), -0.85f, 0.85f) : 0f;
+                        bestArea = area;
+                        bestMinX = minX;
+                        bestMaxX = maxX;
+                        bestMeanX = mx;
+                        bestMeanY = my;
+                        bestSlope = slope;
+                    }
+                }
+            }
+
+            if (bestArea < box.Area * 0.15f || Mathf.Abs(bestSlope) < 0.08f)
+                return fallback;
+
+            float cbw = Mathf.Max(1f, bestMaxX - bestMinX + 1f);
+            float estH = Mathf.Clamp((bestArea / cbw) * 1.35f, 10f, box.Height * 0.95f);
+            float halfH = estH * 0.62f;
+            float lx = Mathf.Max(0f, bestMinX - Mathf.Max(2f, cbw * 0.06f));
+            float rx = Mathf.Min(rw - 1f, bestMaxX + Mathf.Max(2f, cbw * 0.06f));
+            float ly = bestMeanY + bestSlope * (lx - bestMeanX);
+            float ry = bestMeanY + bestSlope * (rx - bestMeanX);
+
+            Vector2 tl = new Vector2(rx1 + lx, Mathf.Clamp(ry1 + ly - halfH, 0f, fullH - 1f));
+            Vector2 tr = new Vector2(rx1 + rx, Mathf.Clamp(ry1 + ry - halfH, 0f, fullH - 1f));
+            Vector2 br = new Vector2(rx1 + rx, Mathf.Clamp(ry1 + ry + halfH, 0f, fullH - 1f));
+            Vector2 bl = new Vector2(rx1 + lx, Mathf.Clamp(ry1 + ly + halfH, 0f, fullH - 1f));
+            return new PlateQuad(tl, tr, br, bl, fullW, fullH);
+        }
+
+        /// <summary>
         /// Detección multirresolución: busca zonas candidatas rápido en baja resolución
         /// y recorta/normaliza cada matrícula desde la imagen a resolución completa (260x64)
         /// para leer matrículas lejanas con mucha mayor nitidez.
@@ -376,6 +568,110 @@ namespace ProyectoRAIA.LicensePlateAR
             return ApplyNms(scored);
         }
 
+        /// <summary>
+        /// Estima un quad desinclinado sobre la imagen original a partir de la recta de los caracteres
+        /// (sin doble interpolación). Solo se activa si hay >= 5 caracteres alineados con bajo error
+        /// y pendiente apreciable (|slope| en [0.04, 0.35]).
+        /// </summary>
+        private static bool TryComputeDeskewedQuad(
+            Vector2 tl, Vector2 tr, Vector2 br, Vector2 bl,
+            List<IntRect> charBoxes,
+            int fullW, int fullH,
+            out Vector2 newTl, out Vector2 newTr, out Vector2 newBr, out Vector2 newBl)
+        {
+            newTl = tl; newTr = tr; newBr = br; newBl = bl;
+            if (charBoxes == null || charBoxes.Count < 5)
+                return false;
+
+            float meanX = 0f, meanY = 0f;
+            for (int i = 0; i < charBoxes.Count; i++)
+            {
+                meanX += charBoxes[i].CenterX;
+                meanY += charBoxes[i].CenterY;
+            }
+            meanX /= charBoxes.Count;
+            meanY /= charBoxes.Count;
+
+            float num = 0f, den = 0f;
+            for (int i = 0; i < charBoxes.Count; i++)
+            {
+                float dx = charBoxes[i].CenterX - meanX;
+                num += dx * (charBoxes[i].CenterY - meanY);
+                den += dx * dx;
+            }
+            if (den < 100f)
+                return false;
+
+            float slope = num / den;
+            if (Mathf.Abs(slope) < 0.04f || Mathf.Abs(slope) > 0.35f)
+                return false;
+
+            float intercept = meanY - slope * meanX;
+            float resSum = 0f;
+            for (int i = 0; i < charBoxes.Count; i++)
+                resSum += Mathf.Abs(charBoxes[i].CenterY - (slope * charBoxes[i].CenterX + intercept));
+            if ((resSum / charBoxes.Count) > CanonicalPlateH * 0.08f)
+                return false;
+
+            float medianH = Median(charBoxes, b => b.Height);
+            float halfH = Mathf.Max(medianH * 0.85f, CanonicalPlateH * 0.42f);
+            float vLeftTop = (intercept - halfH) / CanonicalPlateH;
+            float vLeftBot = (intercept + halfH) / CanonicalPlateH;
+            float yRight = slope * (CanonicalPlateW - 1f) + intercept;
+            float vRightTop = (yRight - halfH) / CanonicalPlateH;
+            float vRightBot = (yRight + halfH) / CanonicalPlateH;
+
+            newTl = ClampToImage(Vector2.LerpUnclamped(tl, bl, vLeftTop), fullW, fullH);
+            newBl = ClampToImage(Vector2.LerpUnclamped(tl, bl, vLeftBot), fullW, fullH);
+            newTr = ClampToImage(Vector2.LerpUnclamped(tr, br, vRightTop), fullW, fullH);
+            newBr = ClampToImage(Vector2.LerpUnclamped(tr, br, vRightBot), fullW, fullH);
+            return true;
+        }
+
+        private static Vector2 ClampToImage(Vector2 p, int w, int h)
+        {
+            return new Vector2(Mathf.Clamp(p.x, 0f, w - 1f), Mathf.Clamp(p.y, 0f, h - 1f));
+        }
+
+        private bool ClassifyCanonicalPlate(
+            List<IntRect> charBoxes,
+            bool applySpanishFormat,
+            bool strictSpanishOnly,
+            float minConfidence,
+            out List<CharRecognition> finalChars,
+            out string rawText,
+            out string finalText,
+            out float avgConf)
+        {
+            finalChars = null;
+            rawText = string.Empty;
+            finalText = string.Empty;
+            avgConf = 0f;
+
+            if (strictSpanishOnly)
+            {
+                if (charBoxes.Count < 7 || charBoxes.Count > 10)
+                    return false;
+            }
+            else if (charBoxes.Count < 4 || charBoxes.Count > 9)
+            {
+                return false;
+            }
+
+            var recognizedChars = new List<CharRecognition>(charBoxes.Count);
+            for (int i = 0; i < charBoxes.Count; i++)
+            {
+                IntRect box = charBoxes[i];
+                IntRect padded = ExpandRect(box, 1, Mathf.Max(1, Mathf.RoundToInt(box.Height * 0.04f)), CanonicalPlateW, CanonicalPlateH);
+                var (label, conf) = _classifier.ClassifyCrop(_roiGray, CanonicalPlateW, CanonicalPlateH, padded);
+                recognizedChars.Add(new CharRecognition(box, label, conf));
+            }
+
+            return TryExtractBestSpanishWindow(
+                recognizedChars, applySpanishFormat, strictSpanishOnly, minConfidence,
+                out finalChars, out rawText, out finalText, out avgConf);
+        }
+
         private void EvaluateCandidatesMultiRes(
             List<(PlateQuad quad, string source)> candidates,
             int lowW,
@@ -400,35 +696,37 @@ namespace ProyectoRAIA.LicensePlateAR
                 Vector2 br = new Vector2(quad.BR.x * scaleX, quad.BR.y * scaleY);
                 Vector2 bl = new Vector2(quad.BL.x * scaleX, quad.BL.y * scaleY);
 
-                // Extraemos y rectificamos perspectiva/inclinación a 260x64 directamente desde full-res
+                // 1. Primer remuestreo desde la imagen original en alta resolución
                 ExtractCanonicalPlateFromQuad(fullResPixels, fullW, fullH, fullResMirrored, tl, tr, br, bl);
-
                 var charBoxes = SegmentCharactersInRegion(_roiRgb, _roiGray, CanonicalPlateW, CanonicalPlateH, canonicalRect);
-                if (strictSpanishOnly)
+
+                bool hasBest = ClassifyCanonicalPlate(
+                    charBoxes, applySpanishFormat, strictSpanishOnly, minConfidence,
+                    out var finalChars, out string rawText, out string finalText, out float avgConf);
+
+                // 2. Desinclinación universal sobre la imagen original (solo si hay pendiente fiable y mejora el resultado)
+                if (TryComputeDeskewedQuad(tl, tr, br, bl, charBoxes, fullW, fullH,
+                    out Vector2 dTl, out Vector2 dTr, out Vector2 dBr, out Vector2 dBl))
                 {
-                    if (charBoxes.Count < 7 || charBoxes.Count > 10)
-                        continue;
-                }
-                else if (charBoxes.Count < 4 || charBoxes.Count > 9)
-                {
-                    continue;
+                    ExtractCanonicalPlateFromQuad(fullResPixels, fullW, fullH, fullResMirrored, dTl, dTr, dBr, dBl);
+                    var dBoxes = SegmentCharactersInRegion(_roiRgb, _roiGray, CanonicalPlateW, CanonicalPlateH, canonicalRect);
+                    if (ClassifyCanonicalPlate(
+                        dBoxes, applySpanishFormat, strictSpanishOnly, minConfidence,
+                        out var dChars, out string dRaw, out string dFinal, out float dConf))
+                    {
+                        if (!hasBest || dConf > avgConf)
+                        {
+                            hasBest = true;
+                            finalChars = dChars;
+                            rawText = dRaw;
+                            finalText = dFinal;
+                            avgConf = dConf;
+                        }
+                    }
                 }
 
-                var recognizedChars = new List<CharRecognition>(charBoxes.Count);
-                for (int i = 0; i < charBoxes.Count; i++)
-                {
-                    IntRect box = charBoxes[i];
-                    IntRect padded = ExpandRect(box, 1, Mathf.Max(1, Mathf.RoundToInt(box.Height * 0.04f)), CanonicalPlateW, CanonicalPlateH);
-                    var (label, conf) = _classifier.ClassifyCrop(_roiGray, CanonicalPlateW, CanonicalPlateH, padded);
-                    recognizedChars.Add(new CharRecognition(box, label, conf));
-                }
-
-                if (!TryExtractBestSpanishWindow(
-                    recognizedChars, applySpanishFormat, strictSpanishOnly, minConfidence,
-                    out var finalChars, out string rawText, out string finalText, out float avgConf))
-                {
+                if (!hasBest)
                     continue;
-                }
 
                 float lengthBonus = finalChars.Count == 7 ? 1.0f : 0.85f;
                 float sourceBonus = source == "blue_strip" ? 1.05f : 1.0f;

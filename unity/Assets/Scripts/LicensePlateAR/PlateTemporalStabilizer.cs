@@ -24,6 +24,11 @@ namespace ProyectoRAIA.LicensePlateAR
         private readonly Dictionary<string, PlateAccumulator> _accumulators =
             new Dictionary<string, PlateAccumulator>();
 
+        // Consenso carácter a carácter para matrículas españolas de 7 caracteres
+        private readonly Dictionary<char, float>[] _charPositionScores = new Dictionary<char, float>[7];
+        private readonly Dictionary<char, float>[] _charPositionConfSum = new Dictionary<char, float>[7];
+        private readonly Dictionary<char, int>[] _charPositionCounts = new Dictionary<char, int>[7];
+
         private readonly float _trackResetSeconds;
         private readonly int _minVotesToLock;
         private readonly float _switchHysteresis;
@@ -35,10 +40,17 @@ namespace ProyectoRAIA.LicensePlateAR
         private int _totalReadingsInTrack;
         private int _consecutiveDifferentPlateCount;
 
-        public int CurrentWinnerVotes =>
-            !string.IsNullOrEmpty(_currentWinner) && _accumulators.TryGetValue(_currentWinner, out var acc)
-                ? acc.Count
-                : 0;
+        public int CurrentWinnerVotes
+        {
+            get
+            {
+                if (string.IsNullOrEmpty(_currentWinner))
+                    return 0;
+                if (_accumulators.TryGetValue(_currentWinner, out var acc))
+                    return acc.Count;
+                return _totalReadingsInTrack;
+            }
+        }
 
         public int TotalReadingsInTrack => _totalReadingsInTrack;
 
@@ -50,6 +62,12 @@ namespace ProyectoRAIA.LicensePlateAR
             _trackResetSeconds = trackResetSeconds;
             _minVotesToLock = Mathf.Max(1, minVotesToLock);
             _switchHysteresis = Mathf.Max(1.0f, switchHysteresis);
+            for (int i = 0; i < 7; i++)
+            {
+                _charPositionScores[i] = new Dictionary<char, float>();
+                _charPositionConfSum[i] = new Dictionary<char, float>();
+                _charPositionCounts[i] = new Dictionary<char, int>();
+            }
         }
 
         public bool Update(
@@ -73,12 +91,12 @@ namespace ProyectoRAIA.LicensePlateAR
                     Reset();
                 }
 
-                // Si recibimos 2 lecturas seguidas muy distintas al ganador actual (>= 3 caracteres distintos),
-                // es otra matrícula en el mismo sitio (ej. cambio rápido de foto/coche) -> reinicio inmediato.
+                // Si recibimos 2 lecturas seguidas en la misma zona con >= 4 caracteres distintos,
+                // es un cambio rápido de foto/coche en el mismo sitio -> reinicio inmediato.
                 if (_hasTrack && !string.IsNullOrEmpty(_currentWinner))
                 {
                     int diffs = HammingDistance(_currentWinner, latest.Text);
-                    if (diffs >= 3)
+                    if (diffs >= 4)
                     {
                         _consecutiveDifferentPlateCount++;
                         if (_consecutiveDifferentPlateCount >= 2)
@@ -109,6 +127,25 @@ namespace ProyectoRAIA.LicensePlateAR
                 if (latest.Confidence > acc.MaxConfidence)
                     acc.MaxConfidence = latest.Confidence;
 
+                // Acumulación carácter a carácter (reconstruye la matrícula real aunque algún frame falle 1 letra)
+                if (latest.Text.Length == 7)
+                {
+                    bool hasPerCharConf = latest.Characters != null && latest.Characters.Count == 7;
+                    for (int pos = 0; pos < 7; pos++)
+                    {
+                        char ch = latest.Text[pos];
+                        float cConf = hasPerCharConf ? latest.Characters[pos].Confidence : latest.Confidence;
+                        float cWeight = cConf * cConf;
+
+                        var scores = _charPositionScores[pos];
+                        var confSums = _charPositionConfSum[pos];
+                        var counts = _charPositionCounts[pos];
+                        scores[ch] = (scores.TryGetValue(ch, out float prevS) ? prevS : 0f) + cWeight;
+                        confSums[ch] = (confSums.TryGetValue(ch, out float prevC) ? prevC : 0f) + cConf;
+                        counts[ch] = (counts.TryGetValue(ch, out int prevN) ? prevN : 0) + 1;
+                    }
+                }
+
                 if (!_hasTrack)
                 {
                     _smoothedRect = latest.ViewportRect;
@@ -136,6 +173,23 @@ namespace ProyectoRAIA.LicensePlateAR
                 return false;
             }
 
+            // Intentamos construir consenso carácter a carácter cuando ya hay >= minVotes lecturas
+            if (_totalReadingsInTrack >= _minVotesToLock && TryBuildCharConsensus(out string consensusPlate, out float consensusConf))
+            {
+                stableText = consensusPlate;
+                if (_accumulators.TryGetValue(consensusPlate, out var exactAcc))
+                {
+                    float avgConf = exactAcc.ConfidenceSum / exactAcc.Count;
+                    stableConfidence = Mathf.Clamp01(0.65f * avgConf + 0.35f * exactAcc.MaxConfidence);
+                }
+                else
+                {
+                    stableConfidence = consensusConf;
+                }
+                stableRect = _smoothedRect;
+                return true;
+            }
+
             var winnerAcc = _accumulators[_currentWinner];
             if (winnerAcc.Count < _minVotesToLock)
             {
@@ -146,11 +200,45 @@ namespace ProyectoRAIA.LicensePlateAR
             }
 
             stableText = _currentWinner;
-            // Confianza combinada: media ponderada hacia el mejor acierto observado
-            float avgConf = winnerAcc.ConfidenceSum / winnerAcc.Count;
-            stableConfidence = Mathf.Clamp01(0.65f * avgConf + 0.35f * winnerAcc.MaxConfidence);
+            float fallbackAvg = winnerAcc.ConfidenceSum / winnerAcc.Count;
+            stableConfidence = Mathf.Clamp01(0.65f * fallbackAvg + 0.35f * winnerAcc.MaxConfidence);
             stableRect = _smoothedRect;
             return true;
+        }
+
+        private bool TryBuildCharConsensus(out string plate, out float confidence)
+        {
+            char[] built = new char[7];
+            float confSum = 0f;
+
+            for (int pos = 0; pos < 7; pos++)
+            {
+                var scores = _charPositionScores[pos];
+                if (scores.Count == 0)
+                {
+                    plate = string.Empty;
+                    confidence = 0f;
+                    return false;
+                }
+
+                char bestCh = '\0';
+                float bestScore = -1f;
+                foreach (var kvp in scores)
+                {
+                    if (kvp.Value > bestScore)
+                    {
+                        bestScore = kvp.Value;
+                        bestCh = kvp.Key;
+                    }
+                }
+                built[pos] = bestCh;
+                int count = _charPositionCounts[pos][bestCh];
+                confSum += _charPositionConfSum[pos][bestCh] / Mathf.Max(1, count);
+            }
+
+            plate = new string(built);
+            confidence = Mathf.Clamp01(confSum / 7f);
+            return HogSvmClassifier.IsValidSpanishPlate(plate);
         }
 
         private void UpdateWinner()
@@ -211,9 +299,25 @@ namespace ProyectoRAIA.LicensePlateAR
             return diffs;
         }
 
+        /// <summary>
+        /// Mantiene vivo el seguimiento actual cuando YOLO confirma que la matrícula
+        /// sigue visible aunque el frame puntual estuviera borroso para el OCR.
+        /// </summary>
+        public void KeepAlive(float currentTime)
+        {
+            if (_hasTrack)
+                _lastDetectionTime = currentTime;
+        }
+
         public void Reset()
         {
             _accumulators.Clear();
+            for (int i = 0; i < 7; i++)
+            {
+                _charPositionScores[i].Clear();
+                _charPositionConfSum[i].Clear();
+                _charPositionCounts[i].Clear();
+            }
             _currentWinner = string.Empty;
             _hasTrack = false;
             _totalReadingsInTrack = 0;

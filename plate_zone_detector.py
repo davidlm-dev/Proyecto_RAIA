@@ -25,6 +25,8 @@ from license_plate_ocr import MODEL_PATH, hog_features
 
 RECTIFIED_WIDTH = 260
 RECTIFIED_HEIGHT = 64
+YOLO_MODEL_PATH = Path(__file__).parent / "artifacts" / "license_plate_yolo.onnx"
+YOLO_INPUT_SIZE = 640
 
 # Confusiones típicas dígito <-> letra en matrículas españolas (formato NNNNLLL)
 _LETTER_TO_DIGIT = {"O": "0", "D": "0", "I": "1", "L": "1", "Z": "2", "A": "4", "S": "5", "G": "6", "B": "8"}
@@ -512,6 +514,60 @@ def segment_plate_characters(
     return shifted_boxes, full_mask
 
 
+def _estimate_character_slope_quad(
+    quad: np.ndarray,
+    boxes: list[tuple[int, int, int, int]],
+    rect_w: int = RECTIFIED_WIDTH,
+    rect_h: int = RECTIFIED_HEIGHT,
+) -> np.ndarray | None:
+    """Estima un quad desinclinado sobre la imagen original a partir de la recta de los caracteres.
+
+    Solo se activa si hay >= 5 caracteres bien alineados (error residual bajo) y una
+    inclinación apreciable (|slope| en [0.04, 0.35]), evitando falsas pendientes por ruido.
+    """
+    if len(boxes) < 5:
+        return None
+
+    cxs = np.array([(b[0] + b[2]) * 0.5 for b in boxes], dtype=np.float32)
+    cys = np.array([(b[1] + b[3]) * 0.5 for b in boxes], dtype=np.float32)
+    if float(np.var(cxs)) < 100.0:
+        return None
+
+    slope, intercept = np.polyfit(cxs, cys, 1)
+    slope = float(slope)
+    if not (0.04 <= abs(slope) <= 0.35):
+        return None
+
+    residuals = np.abs(cys - (slope * cxs + intercept))
+    if float(np.mean(residuals)) > rect_h * 0.08:
+        return None
+
+    # Mapeamos las 4 esquinas corregidas (en espacio rectificado 260x64) de vuelta a la imagen original
+    src_quad = order_quad_points(quad)
+    dst_rect = np.array(
+        [[0, 0], [rect_w - 1, 0], [rect_w - 1, rect_h - 1], [0, rect_h - 1]],
+        dtype=np.float32,
+    )
+    inv_matrix = cv2.getPerspectiveTransform(dst_rect, src_quad)
+
+    median_h = float(np.median([b[3] - b[1] for b in boxes]))
+    half_h = max(median_h * 0.85, rect_h * 0.42)
+    y_left = intercept
+    y_right = slope * (rect_w - 1) + intercept
+
+    refined_rect_pts = np.array(
+        [
+            [[0.0, y_left - half_h]],
+            [[float(rect_w - 1), y_right - half_h]],
+            [[float(rect_w - 1), y_right + half_h]],
+            [[0.0, y_left + half_h]],
+        ],
+        dtype=np.float32,
+    )
+    mapped = cv2.perspectiveTransform(refined_rect_pts, inv_matrix).reshape(4, 2)
+    return order_quad_points(mapped)
+
+
 def format_spanish_plate(raw_text: str) -> str:
     """Normaliza una lectura de 7 caracteres al patrón español moderno NNNNLLL."""
     if len(raw_text) != 7:
@@ -537,10 +593,157 @@ def is_valid_spanish_plate(text: str) -> bool:
     )
 
 
-class LicensePlateRecognizer:
-    """Pipeline completo: detección de zona -> rectificación -> segmentación -> HOG+SVM."""
+def _refine_yolo_box_to_quad(
+    image_bgr: np.ndarray,
+    box_xywh: tuple[int, int, int, int],
+) -> np.ndarray:
+    """Refina la caja axis-aligned de YOLO a un paralelogramo si la matrícula está inclinada."""
+    img_h, img_w = image_bgr.shape[:2]
+    x, y, bw, bh = box_xywh
+    pad_x = max(4, int(bw * 0.08))
+    pad_y = max(4, int(bh * 0.10))
+    rx1 = max(0, x - pad_x)
+    ry1 = max(0, y - pad_y)
+    rx2 = min(img_w, x + bw + pad_x)
+    ry2 = min(img_h, y + bh + pad_y)
+    roi = image_bgr[ry1:ry2, rx1:rx2]
 
-    def __init__(self, model_path: Path = MODEL_PATH) -> None:
+    fallback = np.array(
+        [[x, y], [x + bw, y], [x + bw, y + bh], [x, y + bh]],
+        dtype=np.float32,
+    )
+    if roi.size == 0 or (bw / float(max(1, bh))) > 2.2:
+        # Matrícula casi horizontal: la caja de YOLO ya encaja muy bien
+        return fallback
+
+    # Para matrículas inclinadas o cortas (ej. 35°), ajustamos el paralelogramo blanco/claro dentro de la caja YOLO
+    b_ch, g_ch, r_ch = roi[:, :, 0], roi[:, :, 1], roi[:, :, 2]
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    chroma = np.maximum(np.maximum(r_ch, g_ch), b_ch) - np.minimum(np.minimum(r_ch, g_ch), b_ch)
+    mask = np.where(
+        ((gray >= 95) & (chroma <= 90)) | ((gray >= 120) & (b_ch >= g_ch) & (g_ch >= r_ch) & (r_ch >= 70)),
+        255,
+        0,
+    ).astype(np.uint8)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return fallback
+
+    best_cnt = max(contours, key=cv2.contourArea)
+    area = cv2.contourArea(best_cnt)
+    if area < bw * bh * 0.15:
+        return fallback
+
+    pts = best_cnt.reshape(-1, 2).astype(np.float32)
+    min_x, max_x = float(pts[:, 0].min()), float(pts[:, 0].max())
+    cbw = max(1.0, max_x - min_x + 1.0)
+    mean_x, mean_y = float(pts[:, 0].mean()), float(pts[:, 1].mean())
+    # Evitamos saltar al parachoques blanco en el borde superior/inferior de la caja YOLO
+    if abs(mean_y - roi.shape[0] * 0.5) > roi.shape[0] * 0.25:
+        return fallback
+    dx = pts[:, 0] - mean_x
+    denom = float(np.dot(dx, dx))
+    slope = float(np.clip(np.dot(dx, pts[:, 1] - mean_y) / denom, -0.85, 0.85)) if denom > 1.0 else 0.0
+    if abs(slope) < 0.08:
+        return fallback
+
+    est_h = float(np.clip((area / cbw) * 1.08, 10.0, bh * 0.95))
+    half_h = est_h * 0.62
+    lx = max(0.0, min_x - max(2.0, cbw * 0.06))
+    rx = min(float(roi.shape[1] - 1), max_x + max(2.0, cbw * 0.06))
+    ly = mean_y + slope * (lx - mean_x)
+    ry = mean_y + slope * (rx - mean_x)
+
+    quad = np.array(
+        [
+            [rx1 + lx, np.clip(ry1 + ly - half_h, 0, img_h - 1)],
+            [rx1 + rx, np.clip(ry1 + ry - half_h, 0, img_h - 1)],
+            [rx1 + rx, np.clip(ry1 + ry + half_h, 0, img_h - 1)],
+            [rx1 + lx, np.clip(ry1 + ly + half_h, 0, img_h - 1)],
+        ],
+        dtype=np.float32,
+    )
+    return quad
+
+
+class YoloPlateDetector:
+    """Detector de zonas de matrícula basado en YOLOv8n ONNX usando OpenCV DNN."""
+
+    def __init__(
+        self,
+        onnx_path: Path = YOLO_MODEL_PATH,
+        conf_threshold: float = 0.25,
+        nms_threshold: float = 0.45,
+    ) -> None:
+        if not onnx_path.is_file():
+            raise FileNotFoundError(f"No se encontró el modelo YOLO ONNX en {onnx_path}")
+        self.net = cv2.dnn.readNetFromONNX(str(onnx_path))
+        self.conf_threshold = conf_threshold
+        self.nms_threshold = nms_threshold
+
+    def detect_candidates(self, image_bgr: np.ndarray) -> list[tuple[np.ndarray, str]]:
+        """Devuelve una lista de cuadriláteros (4, 2) de matrículas detectadas por YOLO."""
+        h, w = image_bgr.shape[:2]
+        scale = min(YOLO_INPUT_SIZE / w, YOLO_INPUT_SIZE / h)
+        nw, nh = int(round(w * scale)), int(round(h * scale))
+        pad_x, pad_y = (YOLO_INPUT_SIZE - nw) // 2, (YOLO_INPUT_SIZE - nh) // 2
+
+        canvas = np.full((YOLO_INPUT_SIZE, YOLO_INPUT_SIZE, 3), 114, dtype=np.uint8)
+        canvas[pad_y : pad_y + nh, pad_x : pad_x + nw] = cv2.resize(
+            image_bgr, (nw, nh), interpolation=cv2.INTER_LINEAR
+        )
+
+        blob = cv2.dnn.blobFromImage(
+            canvas, 1.0 / 255.0, (YOLO_INPUT_SIZE, YOLO_INPUT_SIZE), swapRB=True, crop=False
+        )
+        self.net.setInput(blob)
+        out = self.net.forward()
+
+        preds = out[0].T if out.shape[1] < out.shape[2] else out[0]
+        confs = preds[:, 4] if preds.shape[1] == 5 else preds[:, 4:].max(axis=1)
+        valid_indices = np.flatnonzero(confs >= self.conf_threshold)
+        if len(valid_indices) == 0:
+            return []
+
+        boxes: list[list[int]] = []
+        scores: list[float] = []
+        for idx in valid_indices:
+            cx, cy, bw, bh = preds[idx, :4]
+            x1 = max(0, int(round((cx - bw * 0.5 - pad_x) / scale)))
+            y1 = max(0, int(round((cy - bh * 0.5 - pad_y) / scale)))
+            box_w = min(w - x1, max(1, int(round(bw / scale))))
+            box_h = min(h - y1, max(1, int(round(bh / scale))))
+            boxes.append([x1, y1, box_w, box_h])
+            scores.append(float(confs[idx]))
+
+        keep = cv2.dnn.NMSBoxes(boxes, scores, self.conf_threshold, self.nms_threshold)
+        if len(keep) == 0:
+            return []
+
+        candidates: list[tuple[np.ndarray, str]] = []
+        for i in keep.flatten():
+            bx, by, bw, bh = boxes[int(i)]
+            # Pequeño margen exterior para no cortar caracteres en los bordes de la caja YOLO
+            mx = max(2, int(bw * 0.04))
+            my = max(2, int(bh * 0.06))
+            rx = max(0, bx - mx)
+            ry = max(0, by - my)
+            rw = min(w - rx, bw + 2 * mx)
+            rh = min(h - ry, bh + 2 * my)
+            quad = _refine_yolo_box_to_quad(image_bgr, (rx, ry, rw, rh))
+            candidates.append((quad, "yolo"))
+        return candidates
+
+
+class LicensePlateRecognizer:
+    """Pipeline híbrido: detección de zona (YOLOv8n ONNX o clásica) -> segmentación -> HOG+SVM."""
+
+    def __init__(
+        self,
+        model_path: Path = MODEL_PATH,
+        yolo_path: Path = YOLO_MODEL_PATH,
+        use_yolo: bool = True,
+    ) -> None:
         if not model_path.is_file():
             raise FileNotFoundError(
                 f"No se encontró el modelo SVM en {model_path}. "
@@ -549,6 +752,9 @@ class LicensePlateRecognizer:
         bundle = joblib.load(model_path)
         self.model = bundle["model"]
         self.classes = [str(c) for c in self.model.classes_]
+        self.yolo_detector: YoloPlateDetector | None = None
+        if use_yolo and yolo_path.is_file():
+            self.yolo_detector = YoloPlateDetector(yolo_path)
 
     def classify_character_crop(self, crop_bgr_or_gray: np.ndarray) -> tuple[str, float]:
         """Clasifica un recorte de carácter y devuelve (etiqueta, confianza 0..1)."""
@@ -607,6 +813,72 @@ class LicensePlateRecognizer:
         )
         return char_detections, raw_text, final_text, avg_conf, binary_mask
 
+    def _extract_best_plate_from_quad(
+        self,
+        image_bgr: np.ndarray,
+        quad: np.ndarray,
+        min_chars: int,
+        max_chars: int,
+        apply_spanish_format: bool,
+        strict_spanish_only: bool,
+        min_confidence: float,
+    ) -> tuple[np.ndarray, np.ndarray, list[CharacterDetection], str, str, float, np.ndarray] | None:
+        rectified = warp_plate_quad(image_bgr, quad)
+        chars, raw_text, final_text, avg_conf, binary_mask = self.read_rectified_plate(
+            rectified, apply_spanish_format=(apply_spanish_format or strict_spanish_only)
+        )
+
+        def _validate(
+            c_list: list[CharacterDetection], r_txt: str, f_txt: str, conf: float
+        ) -> tuple[list[CharacterDetection], str, str, float] | None:
+            if strict_spanish_only:
+                if not (7 <= len(c_list) <= 10):
+                    return None
+                best_w = None
+                for start in range(len(c_list) - 6):
+                    sub = c_list[start : start + 7]
+                    sub_raw = "".join(c.label for c in sub)
+                    sub_fmt = format_spanish_plate(sub_raw)
+                    if not is_valid_spanish_plate(sub_fmt):
+                        continue
+                    sub_conf = float(np.mean([c.confidence for c in sub]))
+                    if best_w is None or sub_conf > best_w[3]:
+                        best_w = (sub, sub_raw, sub_fmt, sub_conf)
+                if best_w is None or best_w[3] < min_confidence:
+                    return None
+                return best_w
+            if not (min_chars <= len(c_list) <= max_chars) or conf < min_confidence:
+                return None
+            return (c_list, r_txt, f_txt, conf)
+
+        orig_valid = _validate(chars, raw_text, final_text, avg_conf)
+        best_result = (
+            (quad, rectified, orig_valid[0], orig_valid[1], orig_valid[2], orig_valid[3], binary_mask)
+            if orig_valid is not None
+            else None
+        )
+
+        # Desinclinación universal sobre la imagen original si los caracteres presentan pendiente
+        deskewed_quad = _estimate_character_slope_quad(quad, [c.box for c in chars])
+        if deskewed_quad is not None:
+            deskewed_rect = warp_plate_quad(image_bgr, deskewed_quad)
+            d_chars, d_raw, d_fmt, d_conf, d_mask = self.read_rectified_plate(
+                deskewed_rect, apply_spanish_format=(apply_spanish_format or strict_spanish_only)
+            )
+            d_valid = _validate(d_chars, d_raw, d_fmt, d_conf)
+            if d_valid is not None and (best_result is None or d_valid[3] > best_result[5]):
+                best_result = (
+                    deskewed_quad,
+                    deskewed_rect,
+                    d_valid[0],
+                    d_valid[1],
+                    d_valid[2],
+                    d_valid[3],
+                    d_mask,
+                )
+
+        return best_result
+
     def detect_and_read(
         self,
         image_bgr: np.ndarray,
@@ -614,43 +886,32 @@ class LicensePlateRecognizer:
         max_chars: int = 9,
         apply_spanish_format: bool = True,
         strict_spanish_only: bool = True,
-        min_confidence: float = 0.75,
+        min_confidence: float = 0.72,
     ) -> list[PlateDetection]:
         """Detecta todas las zonas de matrícula en una imagen y lee su texto."""
         img_h, img_w = image_bgr.shape[:2]
         raw_candidates: list[tuple[np.ndarray, str]] = []
-        raw_candidates.extend(detect_blue_strip_candidates(image_bgr))
-        raw_candidates.extend(detect_bright_plate_candidates(image_bgr))
-        raw_candidates.extend(detect_morphology_candidates(image_bgr))
+        if self.yolo_detector is not None:
+            raw_candidates.extend(self.yolo_detector.detect_candidates(image_bgr))
+        else:
+            raw_candidates.extend(detect_blue_strip_candidates(image_bgr))
+            raw_candidates.extend(detect_bright_plate_candidates(image_bgr))
+            raw_candidates.extend(detect_morphology_candidates(image_bgr))
 
         scored_detections: list[tuple[float, PlateDetection]] = []
         for quad, source in raw_candidates:
-            rectified = warp_plate_quad(image_bgr, quad)
-            chars, raw_text, final_text, avg_conf, binary_mask = self.read_rectified_plate(
-                rectified, apply_spanish_format=(apply_spanish_format or strict_spanish_only)
+            extracted = self._extract_best_plate_from_quad(
+                image_bgr,
+                quad,
+                min_chars,
+                max_chars,
+                apply_spanish_format,
+                strict_spanish_only,
+                min_confidence,
             )
-            if strict_spanish_only:
-                if not (7 <= len(chars) <= 10):
-                    continue
-                # Ventana deslizante de 7 caracteres: descarta banda europea en sombra o tornillos en bordes
-                best_window = None
-                for start in range(len(chars) - 6):
-                    sub_chars = chars[start : start + 7]
-                    sub_raw = "".join(c.label for c in sub_chars)
-                    sub_fmt = format_spanish_plate(sub_raw)
-                    if not is_valid_spanish_plate(sub_fmt):
-                        continue
-                    sub_conf = float(np.mean([c.confidence for c in sub_chars]))
-                    if best_window is None or sub_conf > best_window[3]:
-                        best_window = (sub_chars, sub_raw, sub_fmt, sub_conf)
-                if best_window is None:
-                    continue
-                chars, raw_text, final_text, avg_conf = best_window
-            elif not (min_chars <= len(chars) <= max_chars):
+            if extracted is None:
                 continue
-
-            if avg_conf < min_confidence:
-                continue
+            final_quad, rectified, chars, raw_text, final_text, avg_conf, binary_mask = extracted
 
             # Puntuación compuesta: favorece 7 caracteres (matrícula española) + alta confianza
             length_bonus = 1.0 if len(chars) == 7 else 0.85 if 5 <= len(chars) <= 8 else 0.65
@@ -658,8 +919,8 @@ class LicensePlateRecognizer:
             score = avg_conf * length_bonus * source_bonus
 
             detection = PlateDetection(
-                bbox=_quad_to_bbox(quad, img_w, img_h),
-                quad=quad,
+                bbox=_quad_to_bbox(final_quad, img_w, img_h),
+                quad=final_quad,
                 rectified_plate=rectified,
                 binary_mask=binary_mask,
                 characters=chars,

@@ -198,7 +198,15 @@ namespace ProyectoRAIA.LicensePlateAR
 
             Vector3 worldPos = ComputeArWorldPosition(stableViewportRect);
             if (plateOverlay != null)
-                plateOverlay.ShowPlate(HogSvmClassifier.FormatWithSpace(stableText), stableConf, worldPos);
+            {
+                plateOverlay.ShowPlate(
+                    HogSvmClassifier.FormatWithSpace(stableText),
+                    stableConf,
+                    worldPos,
+                    _stabilizer.CurrentWinnerVotes,
+                    _stabilizer.TotalReadingsInTrack
+                );
+            }
         }
 
         private Vector3 ComputeArWorldPosition(Rect viewportRect)
