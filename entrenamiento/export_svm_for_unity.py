@@ -8,12 +8,17 @@ tiempo real en móviles AR Foundation sin dependencias externas ni servidor.
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import joblib
 import numpy as np
 
-from license_plate_ocr import (
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+if str(PROJECT_DIR) not in sys.path:
+    sys.path.insert(0, str(PROJECT_DIR))
+
+from entrenamiento.license_plate_ocr import (
     CELL_SIZE,
     CHAR_HEIGHT,
     CHAR_WIDTH,
@@ -21,9 +26,8 @@ from license_plate_ocr import (
     ORIENTATION_BINS,
 )
 
-PROJECT_DIR = Path(__file__).parent
 UNITY_WEIGHTS_PATH = (
-    PROJECT_DIR / "unity" / "Assets" / "StreamingAssets" / "plate_svm_weights.json"
+    PROJECT_DIR / "frontend" / "unity" / "Assets" / "StreamingAssets" / "plate_svm_weights.json"
 )
 
 

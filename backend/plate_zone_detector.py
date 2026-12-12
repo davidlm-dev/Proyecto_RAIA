@@ -13,6 +13,7 @@ completas (cámara / AR) sin depender de las cajas anotadas del dataset:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import sys
 from pathlib import Path
 from typing import Iterable
 
@@ -21,11 +22,15 @@ import joblib
 import numpy as np
 from PIL import Image
 
-from license_plate_ocr import MODEL_PATH, hog_features
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+if str(PROJECT_DIR) not in sys.path:
+    sys.path.insert(0, str(PROJECT_DIR))
+
+from entrenamiento.license_plate_ocr import MODEL_PATH, hog_features
 
 RECTIFIED_WIDTH = 260
 RECTIFIED_HEIGHT = 64
-YOLO_MODEL_PATH = Path(__file__).parent / "artifacts" / "license_plate_yolo.onnx"
+YOLO_MODEL_PATH = PROJECT_DIR / "artifacts" / "license_plate_yolo.onnx"
 YOLO_INPUT_SIZE = 640
 
 # Confusiones típicas dígito <-> letra en matrículas españolas (formato NNNNLLL)

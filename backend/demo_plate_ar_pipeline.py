@@ -9,6 +9,7 @@ Permite probar:
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
 import cv2
@@ -16,13 +17,16 @@ import matplotlib.pyplot as plt
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from plate_zone_detector import (
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+if str(PROJECT_DIR) not in sys.path:
+    sys.path.insert(0, str(PROJECT_DIR))
+
+from backend.plate_zone_detector import (
     LicensePlateRecognizer,
     PlateDetection,
     draw_ar_overlay,
 )
 
-PROJECT_DIR = Path(__file__).parent
 OUTPUT_DIR = PROJECT_DIR / "outputs"
 
 

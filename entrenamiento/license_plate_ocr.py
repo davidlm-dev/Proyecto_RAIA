@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from time import perf_counter
 
@@ -12,14 +13,17 @@ from PIL import Image, ImageOps
 from sklearn.metrics import accuracy_score
 from sklearn.svm import LinearSVC
 
-from plate_ocr_visualization import (
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+if str(PROJECT_DIR) not in sys.path:
+    sys.path.insert(0, str(PROJECT_DIR))
+
+from entrenamiento.plate_ocr_visualization import (
     plot_dataset_info,
     plot_example_steps,
     plot_evaluation,
 )
 
 
-PROJECT_DIR = Path(__file__).parent
 DATASET_DIR = PROJECT_DIR.parent / "datasets" / "UC3M-LP"
 OUTPUT_DIR = PROJECT_DIR / "outputs"
 MODEL_PATH = PROJECT_DIR / "artifacts" / "plate_character_svm.joblib"
