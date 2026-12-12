@@ -79,6 +79,40 @@ namespace ProyectoRAIA.LicensePlateAR
             return EncodeRegionToJpeg(fullPixels, srcW, srcH, verticallyMirrored, fallback, maxCropSide);
         }
 
+        /// <summary>
+        /// Devuelve la caja del vehículo que contiene la matrícula en coordenadas
+        /// normalizadas de viewport (0..1, origen abajo-izquierda) para overlays AR.
+        /// </summary>
+        public Rect DetectVehicleViewportRectForPlate(
+            Texture sourceTexture,
+            int srcW,
+            int srcH,
+            bool verticallyMirrored,
+            Rect plateViewportRect)
+        {
+            IntRect box = FindEnclosingVehicleBox(
+                sourceTexture, srcW, srcH, verticallyMirrored, plateViewportRect
+            );
+            return IntRectToViewportRect(box, srcW, srcH);
+        }
+
+        public static Rect ComputeGeometricVehicleViewportRect(Rect plateViewportRect, int srcW, int srcH)
+        {
+            IntRect box = ComputeGeometricVehicleBox(plateViewportRect, srcW, srcH);
+            return IntRectToViewportRect(box, srcW, srcH);
+        }
+
+        private static Rect IntRectToViewportRect(IntRect box, int srcW, int srcH)
+        {
+            float wDen = Mathf.Max(1, srcW);
+            float hDen = Mathf.Max(1, srcH);
+            float x = Mathf.Clamp01(box.X / wDen);
+            float y = Mathf.Clamp01(1f - (box.Bottom / hDen));
+            float w = Mathf.Clamp(box.Width / wDen, 0.02f, 1f - x);
+            float h = Mathf.Clamp(box.Height / hDen, 0.02f, 1f - y);
+            return new Rect(x, y, w, h);
+        }
+
         private IntRect FindEnclosingVehicleBox(
             Texture sourceTexture,
             int srcW,

@@ -19,6 +19,7 @@ Proyecto_RAIA/
 │
 ├── backend/                               # Pipeline de detección, OCR, BBDD e identificación
 │   ├── database.py                        # Base de datos SQLite (vehículos + historial + alertas)
+│   ├── api_server.py                      # API REST (FastAPI) para conectar Unity con SQLite
 │   ├── plate_zone_detector.py             # YOLOv8n ONNX + fallback clásico + rectificación + HOG/SVM
 │   ├── vehicle_identifier.py              # YOLOv8n COCO ONNX (recorte del coche) + Ollama opcional
 │   ├── demo_plate_ar_pipeline.py          # Demo CLI paso a paso (imágenes y webcam)

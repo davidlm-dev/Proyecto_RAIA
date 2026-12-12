@@ -45,6 +45,11 @@ namespace ProyectoRAIA.LicensePlateAR
         [Tooltip("Segundos que se recuerda marca/color antes de volver a verificar (ideal para control de barrera anti-clonación).")]
         [SerializeField] private float vehicleCacheTtlSeconds = 300f;
 
+        [Header("Base de Datos (ITV / Seguro / Búsqueda y Captura)")]
+        [SerializeField] private bool enableDatabaseLookup = true;
+        [SerializeField] private string databaseApiBaseUrl = "http://127.0.0.1:8000";
+        [SerializeField] private float databaseCacheTtlSeconds = 60f;
+
         [Header("Interfaz")]
         [SerializeField] private TMP_FontAsset uiFont;
 
@@ -67,6 +72,7 @@ namespace ProyectoRAIA.LicensePlateAR
         private YoloPlateDetectorUnity _yoloDetector;
         private YoloVehicleDetectorUnity _vehicleDetector;
         private OllamaVehicleIdentifier _ollamaIdentifier;
+        private VehicleDatabaseClient _dbClient;
         private PlateTemporalStabilizer _stabilizer;
 
         private Color32[] _pixelBuffer;
@@ -93,6 +99,15 @@ namespace ProyectoRAIA.LicensePlateAR
 
         // Referencias UI
         private RawImage _previewImage;
+        private RectTransform _wantedVehicleBox;
+        private CanvasGroup _wantedVehicleGroup;
+        private Image _wantedVehicleFill;
+        private RectTransform _wantedTopBannerRect;
+        private CanvasGroup _wantedTopBannerGroup;
+        private Image _wantedBannerBg;
+        private TextMeshProUGUI _wantedBannerText;
+        private Sprite _redGlassSprite;
+        private Sprite _amberGlassSprite;
         private RectTransform _plateReticle;
         private CanvasGroup _reticleGroup;
         private RectTransform _cardRect;
@@ -112,6 +127,9 @@ namespace ProyectoRAIA.LicensePlateAR
         private Image _vehicleColorDot;
         private Image _vehicleColorDotRing;
         private TextMeshProUGUI _vehicleInfoText;
+        private TextMeshProUGUI _itvStatusText;
+        private TextMeshProUGUI _seguroStatusText;
+        private TextMeshProUGUI _wantedStatusText;
         private TextMeshProUGUI _historyText;
 
         // Estado visual suavizado
@@ -126,11 +144,25 @@ namespace ProyectoRAIA.LicensePlateAR
         private float _displayedRingFill;
         private float _lastValidDetectionTime;
 
+        // Estado de alerta visual sobre el vehículo (Roja = Búsqueda y Captura / Amarilla = Warning)
+        private bool _isCurrentVehicleWanted;
+        private bool _hasTopWarningBanner;
+        private string _topWarningMessage = string.Empty;
+        private VehicleDbRecord _activeDbRecord;
+        private bool _hasActiveDbRecord;
+        private string _activeOllamaBrand = string.Empty;
+        private bool _hasWantedVehicleRect;
+        private Rect _targetWantedRect;
+        private Rect _currentWantedRect;
+        private float _lastVehicleBoxUpdateTime;
+        private float _wantedLockPulse;
+
         private static readonly Vector2 CompactCardSize = new Vector2(236f, 54f);
-        private static readonly Vector2 ExpandedCardSize = new Vector2(280f, 366f);
+        private static readonly Vector2 ExpandedCardSize = new Vector2(280f, 474f);
 
         private static readonly Color MintAccent = new Color(0.10f, 0.90f, 0.61f, 1f);
         private static readonly Color AmberAccent = new Color(0.98f, 0.76f, 0.22f, 1f);
+        private static readonly Color CrimsonAccent = new Color(1.00f, 0.34f, 0.40f, 1f);
         private static readonly Color LabelMuted = new Color(1f, 1f, 1f, 0.56f);
 
         private void Start()
@@ -162,6 +194,7 @@ namespace ProyectoRAIA.LicensePlateAR
                 Debug.Log("[WebCamPlateTester] YOLOv8n COCO activo para recorte de vehículos.");
             }
             _ollamaIdentifier = new OllamaVehicleIdentifier(vehicleCacheTtlSeconds);
+            _dbClient = new VehicleDatabaseClient(databaseCacheTtlSeconds);
             _stabilizer = new PlateTemporalStabilizer(1.50f, minVotesToConfirm, 1.15f);
 
             _devices = WebCamTexture.devices;
@@ -244,6 +277,12 @@ namespace ProyectoRAIA.LicensePlateAR
             bool isLockedAndSteady = _isCardExpanded && _stabilizer != null && _stabilizer.CurrentWinnerVotes >= 8;
             bool isLongIdle = !_isCardExpanded && (Time.time - _lastValidDetectionTime) > 1.5f;
             float targetInterval = (isLockedAndSteady || isLongIdle) ? idleOrLockedInterval : activeAnalysisInterval;
+
+            // Si el vehículo actual está en búsqueda y captura, refrescamos su caja YOLO periódicamente
+            if (_isCurrentVehicleWanted && _hasActiveOverlay && Time.time - _lastVehicleBoxUpdateTime >= 0.22f)
+            {
+                RefreshWantedVehicleBox();
+            }
 
             bool yoloBusy = _yoloDetector != null && _yoloDetector.IsAsyncBusy;
             if (!_isAnalyzing && !yoloBusy && Time.time - _lastDispatchTime >= targetInterval)
@@ -544,6 +583,10 @@ namespace ProyectoRAIA.LicensePlateAR
                             CommitActivePlateToHistory();
                             _displayedConfFill = 0f;
                             _displayedRingFill = 0f;
+                            _isCurrentVehicleWanted = false;
+                            _hasTopWarningBanner = false;
+                            _hasActiveDbRecord = false;
+                            _activeOllamaBrand = string.Empty;
                         }
                         _activeTrackPlate = stableText;
                     }
@@ -702,6 +745,8 @@ namespace ProyectoRAIA.LicensePlateAR
             if (_plateReticle == null || _reticleGroup == null)
                 return;
 
+            UpdateWantedVehicleAnimation();
+
             float targetAlpha = _hasActiveOverlay ? 1f : 0f;
             _reticleGroup.alpha = Mathf.MoveTowards(_reticleGroup.alpha, targetAlpha, Time.deltaTime * 8f);
 
@@ -759,6 +804,7 @@ namespace ProyectoRAIA.LicensePlateAR
             _targetRingFill = totalReadings > 0 ? Mathf.Clamp01(winnerVotes / (float)totalReadings) : 0f;
 
             UpdateVehicleInfoRow(rawKey, winnerVotes);
+            UpdateDatabaseRows(rawKey, confidence, winnerVotes);
 
             if (_historyText != null)
             {
@@ -788,6 +834,11 @@ namespace ProyectoRAIA.LicensePlateAR
             if (_ollamaIdentifier.TryGetCached(plateKey, out var cached))
             {
                 SetVehicleUi($"{cached.Brand} · {cached.ColorName}", cached.SwatchColor, true);
+                if (_activeOllamaBrand != cached.Brand)
+                {
+                    _activeOllamaBrand = cached.Brand ?? string.Empty;
+                    RefreshTopBannerState();
+                }
                 return;
             }
 
@@ -826,9 +877,15 @@ namespace ProyectoRAIA.LicensePlateAR
                     if (_activeTrackPlate != returnedPlate)
                         return;
                     if (info.IsValid)
+                    {
                         SetVehicleUi($"{info.Brand} · {info.ColorName}", info.SwatchColor, true);
+                        _activeOllamaBrand = info.Brand ?? string.Empty;
+                        RefreshTopBannerState();
+                    }
                     else
+                    {
                         SetVehicleUi("Ollama sin conexión", new Color(1f, 1f, 1f, 0.25f), false);
+                    }
                 }
             );
         }
@@ -851,9 +908,364 @@ namespace ProyectoRAIA.LicensePlateAR
             }
         }
 
+        private void UpdateDatabaseRows(string plateKey, float confidence, int winnerVotes)
+        {
+            if (_itvStatusText == null || _seguroStatusText == null || _wantedStatusText == null || _dbClient == null)
+                return;
+
+            if (!enableDatabaseLookup)
+            {
+                Color muted = new Color(1f, 1f, 1f, 0.48f);
+                SetDatabaseUi("Desactivado", muted, "Desactivado", muted, "—", muted);
+                return;
+            }
+
+            if (_dbClient.TryGetCached(plateKey, out var cached))
+            {
+                ApplyDatabaseRecordToUi(cached);
+                return;
+            }
+
+            if (_dbClient.IsQueryInFlight(plateKey))
+            {
+                Color loading = new Color(1f, 1f, 1f, 0.58f);
+                SetDatabaseUi("Consultando...", loading, "Consultando...", loading, "Consultando...", loading);
+                return;
+            }
+
+            if (winnerVotes < minVotesToConfirm)
+            {
+                Color waiting = new Color(1f, 1f, 1f, 0.50f);
+                SetDatabaseUi("Confirmando...", waiting, "Confirmando...", waiting, "—", waiting);
+                return;
+            }
+
+            string detectorSource = _yoloDetector != null ? "yolo" : "classic";
+            Color busy = new Color(1f, 1f, 1f, 0.58f);
+            SetDatabaseUi("Consultando...", busy, "Consultando...", busy, "Consultando...", busy);
+
+            _dbClient.RequestVehicleStatus(
+                this,
+                plateKey,
+                confidence,
+                detectorSource,
+                databaseApiBaseUrl,
+                (returnedPlate, record) =>
+                {
+                    if (_activeTrackPlate != returnedPlate)
+                        return;
+                    ApplyDatabaseRecordToUi(record);
+                }
+            );
+        }
+
+        private void ApplyDatabaseRecordToUi(VehicleDbRecord rec)
+        {
+            Color muted = new Color(1f, 1f, 1f, 0.58f);
+            if (!rec.IsReachable)
+            {
+                SetDatabaseUi("Sin conexión", muted, "Sin conexión", muted, "Sin conexión", muted);
+                _hasActiveDbRecord = false;
+                SetWantedVehicleAlert(false);
+                _hasTopWarningBanner = false;
+                return;
+            }
+
+            if (!rec.Found)
+            {
+                SetDatabaseUi("No registrada", muted, "No registrado", muted, "No consta", muted);
+                _hasActiveDbRecord = false;
+                SetWantedVehicleAlert(false);
+                _hasTopWarningBanner = false;
+                return;
+            }
+
+            _activeDbRecord = rec;
+            _hasActiveDbRecord = true;
+
+            Color itvColor = LevelToColor(rec.ItvNivel);
+            Color segColor = LevelToColor(rec.SeguroNivel);
+            string wantedText = rec.BusquedaCaptura ? "SÍ · ALERTA" : "NO";
+            Color wantedColor = rec.BusquedaCaptura ? CrimsonAccent : MintAccent;
+
+            SetDatabaseUi(rec.ItvEstado, itvColor, rec.SeguroEstado, segColor, wantedText, wantedColor);
+            SetWantedVehicleAlert(rec.BusquedaCaptura);
+            RefreshTopBannerState();
+        }
+
+        private void RefreshTopBannerState()
+        {
+            if (!_hasActiveDbRecord || !_activeDbRecord.Found)
+            {
+                _hasTopWarningBanner = false;
+                return;
+            }
+
+            // Prioridad 1: Búsqueda y captura (rojo + YOLO del coche)
+            if (_activeDbRecord.BusquedaCaptura)
+            {
+                _hasTopWarningBanner = false;
+                if (_wantedBannerBg != null && _redGlassSprite != null)
+                    _wantedBannerBg.sprite = _redGlassSprite;
+                if (_wantedBannerText != null)
+                    _wantedBannerText.text = "¡Vehículo en Búsqueda y Captura!";
+                return;
+            }
+
+            // Prioridad 2: Alertas warning (amarillo Liquid Glass, SIN YOLO del coche)
+            int alertCount = 0;
+            string singleMessage = string.Empty;
+
+            bool itvCaducada = string.Equals(_activeDbRecord.ItvNivel, "CRITICA", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(_activeDbRecord.ItvEstado, "Caducada", StringComparison.OrdinalIgnoreCase);
+            if (itvCaducada)
+            {
+                alertCount++;
+                singleMessage = "ITV Caducada";
+            }
+
+            bool segCaducado = string.Equals(_activeDbRecord.SeguroNivel, "CRITICA", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(_activeDbRecord.SeguroEstado, "Caducado", StringComparison.OrdinalIgnoreCase);
+            if (segCaducado)
+            {
+                alertCount++;
+                singleMessage = "Seguro Caducado";
+            }
+
+            if (IsBrandMismatch(_activeDbRecord.Marca, _activeDbRecord.Modelo, _activeOllamaBrand))
+            {
+                alertCount++;
+                singleMessage = "Modelo No Coincide";
+            }
+
+            if (alertCount > 0)
+            {
+                _hasTopWarningBanner = true;
+                _topWarningMessage = alertCount > 1 ? "Múltiples Alertas" : singleMessage;
+                if (_wantedBannerBg != null && _amberGlassSprite != null)
+                    _wantedBannerBg.sprite = _amberGlassSprite;
+                if (_wantedBannerText != null)
+                    _wantedBannerText.text = _topWarningMessage;
+            }
+            else
+            {
+                _hasTopWarningBanner = false;
+            }
+        }
+
+        private static bool IsBrandMismatch(string dbBrand, string dbModel, string aiBrand)
+        {
+            string det = NormalizeBrandToken(aiBrand);
+            if (string.IsNullOrEmpty(det) || det == "desconocido" || det == "unknown" || det == "noidentificado")
+                return false;
+
+            string regBrand = NormalizeBrandToken(dbBrand);
+            if (string.IsNullOrEmpty(regBrand))
+                return false;
+
+            if (det.Contains(regBrand) || regBrand.Contains(det))
+                return false;
+
+            string regModel = NormalizeBrandToken(dbModel);
+            if (!string.IsNullOrEmpty(regModel) && (det.Contains(regModel) || regModel.Contains(det)))
+                return false;
+
+            return true;
+        }
+
+        private static string NormalizeBrandToken(string raw)
+        {
+            if (string.IsNullOrEmpty(raw))
+                return string.Empty;
+            string formD = raw.Normalize(System.Text.NormalizationForm.FormD);
+            var sb = new System.Text.StringBuilder(formD.Length);
+            for (int i = 0; i < formD.Length; i++)
+            {
+                char ch = formD[i];
+                if (CharUnicodeInfo.GetUnicodeCategory(ch) != UnicodeCategory.NonSpacingMark && char.IsLetterOrDigit(ch))
+                    sb.Append(char.ToLowerInvariant(ch));
+            }
+            return sb.ToString();
+        }
+
+        private void SetWantedVehicleAlert(bool isWanted)
+        {
+            if (isWanted && !_isCurrentVehicleWanted)
+            {
+                // Activación "de golpe" con snap táctico y detección inmediata de la caja YOLO del coche
+                _isCurrentVehicleWanted = true;
+                _wantedLockPulse = 1f;
+                RefreshWantedVehicleBox();
+                if (_hasWantedVehicleRect)
+                {
+                    // Empezamos un 18% más grande para el efecto de encuadre/lock-on al aparecer
+                    Rect r = _targetWantedRect;
+                    float dw = r.width * 0.09f;
+                    float dh = r.height * 0.09f;
+                    _currentWantedRect = new Rect(
+                        Mathf.Clamp01(r.x - dw),
+                        Mathf.Clamp01(r.y - dh),
+                        Mathf.Clamp01(r.width + dw * 2f),
+                        Mathf.Clamp01(r.height + dh * 2f)
+                    );
+                }
+            }
+            else if (!isWanted)
+            {
+                _isCurrentVehicleWanted = false;
+            }
+        }
+
+        private void RefreshWantedVehicleBox()
+        {
+            if (_webCam == null || !_webCam.isPlaying || _webCam.width < 64 || _webCam.height < 64)
+                return;
+
+            _lastVehicleBoxUpdateTime = Time.time;
+            Rect vehRect = _vehicleDetector != null
+                ? _vehicleDetector.DetectVehicleViewportRectForPlate(
+                    _webCam, _webCam.width, _webCam.height, _webCam.videoVerticallyMirrored, _targetRect)
+                : YoloVehicleDetectorUnity.ComputeGeometricVehicleViewportRect(_targetRect, _webCam.width, _webCam.height);
+
+            _targetWantedRect = vehRect;
+            if (!_hasWantedVehicleRect)
+            {
+                _currentWantedRect = vehRect;
+                _hasWantedVehicleRect = true;
+            }
+        }
+
+        private void UpdateWantedVehicleAnimation()
+        {
+            // Onda de pulso compartida para sincronizar la caja YOLO roja y el banner superior Liquid Glass
+            float pulseWave = 0.5f + 0.5f * Mathf.Sin(Time.time * 6.5f);
+
+            // 1. Banner superior Liquid Glass (Rojo = Búsqueda y Captura / Amarillo = Warning)
+            if (_wantedTopBannerRect != null && _wantedTopBannerGroup != null)
+            {
+                bool showBanner = (_isCurrentVehicleWanted || _hasTopWarningBanner) && _hasActiveOverlay;
+                float targetBannerAlpha = showBanner ? 1f : 0f;
+                float bannerFadeSpeed = showBanner ? 9f : 6f;
+                _wantedTopBannerGroup.alpha = Mathf.MoveTowards(_wantedTopBannerGroup.alpha, targetBannerAlpha, Time.deltaTime * bannerFadeSpeed);
+
+                bool bannerVisible = _wantedTopBannerGroup.alpha > 0.01f;
+                if (_wantedTopBannerRect.gameObject.activeSelf != bannerVisible)
+                    _wantedTopBannerRect.gameObject.SetActive(bannerVisible);
+
+                if (bannerVisible)
+                {
+                    float slideY = Mathf.Lerp(10f, -22f, _wantedTopBannerGroup.alpha);
+                    _wantedTopBannerRect.anchoredPosition = new Vector2(0f, slideY);
+
+                    if (_wantedBannerBg != null)
+                    {
+                        if (_isCurrentVehicleWanted)
+                        {
+                            // Parpadeo rojizo sincronizado con el pulso del YOLO del coche
+                            float rTint = Mathf.Lerp(0.76f, 1.15f, pulseWave);
+                            float gTint = Mathf.Lerp(0.68f, 0.92f, pulseWave);
+                            float aTint = Mathf.Lerp(0.84f, 1.00f, pulseWave);
+                            _wantedBannerBg.color = new Color(rTint, gTint, gTint, aTint);
+                        }
+                        else
+                        {
+                            // Pulso suave cálido para el banner amarillo warning
+                            float slowPulse = 0.5f + 0.5f * Mathf.Sin(Time.time * 4.2f);
+                            float bright = Mathf.Lerp(0.84f, 1.08f, slowPulse);
+                            float aTint = Mathf.Lerp(0.86f, 1.00f, slowPulse);
+                            _wantedBannerBg.color = new Color(bright, bright, bright * 0.94f, aTint);
+                        }
+                    }
+                }
+            }
+
+            // 2. Caja táctica roja YOLO alrededor del vehículo completo
+            if (_wantedVehicleBox == null || _wantedVehicleGroup == null)
+                return;
+
+            bool shouldShow = _isCurrentVehicleWanted && _hasActiveOverlay && _hasWantedVehicleRect;
+            float targetAlpha = shouldShow ? 1f : 0f;
+            float fadeSpeed = shouldShow ? 10f : 6f;
+            _wantedVehicleGroup.alpha = Mathf.MoveTowards(_wantedVehicleGroup.alpha, targetAlpha, Time.deltaTime * fadeSpeed);
+
+            if (_wantedVehicleGroup.alpha <= 0.01f)
+            {
+                if (_wantedVehicleBox.gameObject.activeSelf)
+                    _wantedVehicleBox.gameObject.SetActive(false);
+                if (!shouldShow)
+                    _hasWantedVehicleRect = false;
+                return;
+            }
+
+            if (!_wantedVehicleBox.gameObject.activeSelf)
+                _wantedVehicleBox.gameObject.SetActive(true);
+
+            _wantedLockPulse = Mathf.MoveTowards(_wantedLockPulse, 0f, Time.deltaTime * 3.2f);
+
+            float lerpSpeed = _wantedLockPulse > 0.05f ? 14f : 9f;
+            float t = 1f - Mathf.Exp(-lerpSpeed * Time.deltaTime);
+            _currentWantedRect = new Rect(
+                Mathf.Lerp(_currentWantedRect.x, _targetWantedRect.x, t),
+                Mathf.Lerp(_currentWantedRect.y, _targetWantedRect.y, t),
+                Mathf.Lerp(_currentWantedRect.width, _targetWantedRect.width, t),
+                Mathf.Lerp(_currentWantedRect.height, _targetWantedRect.height, t)
+            );
+
+            // Latido táctico suave en los bordes de la caja roja
+            float expandPx = 4f + pulseWave * 5f + _wantedLockPulse * 14f;
+
+            _wantedVehicleBox.anchorMin = new Vector2(_currentWantedRect.xMin, _currentWantedRect.yMin);
+            _wantedVehicleBox.anchorMax = new Vector2(_currentWantedRect.xMax, _currentWantedRect.yMax);
+            _wantedVehicleBox.offsetMin = new Vector2(-expandPx, -expandPx);
+            _wantedVehicleBox.offsetMax = new Vector2(expandPx, expandPx);
+
+            if (_wantedVehicleFill != null)
+            {
+                float fillAlpha = 0.06f + pulseWave * 0.11f + _wantedLockPulse * 0.18f;
+                _wantedVehicleFill.color = new Color(1.0f, 0.14f, 0.22f, fillAlpha);
+            }
+        }
+
+        private static Color LevelToColor(string level)
+        {
+            if (string.Equals(level, "OK", StringComparison.OrdinalIgnoreCase))
+                return MintAccent;
+            if (string.Equals(level, "AVISO", StringComparison.OrdinalIgnoreCase))
+                return AmberAccent;
+            if (string.Equals(level, "CRITICA", StringComparison.OrdinalIgnoreCase))
+                return CrimsonAccent;
+            return new Color(1f, 1f, 1f, 0.62f);
+        }
+
+        private void SetDatabaseUi(
+            string itvText, Color itvColor,
+            string segText, Color segColor,
+            string wantedText, Color wantedColor)
+        {
+            if (_itvStatusText != null)
+            {
+                _itvStatusText.text = itvText;
+                _itvStatusText.color = itvColor;
+            }
+            if (_seguroStatusText != null)
+            {
+                _seguroStatusText.text = segText;
+                _seguroStatusText.color = segColor;
+            }
+            if (_wantedStatusText != null)
+            {
+                _wantedStatusText.text = wantedText;
+                _wantedStatusText.color = wantedColor;
+            }
+        }
+
         private void UpdateHudIdle(string placeholder)
         {
             _isCardExpanded = false;
+            _isCurrentVehicleWanted = false;
+            _hasTopWarningBanner = false;
+            _hasActiveDbRecord = false;
+            _activeOllamaBrand = string.Empty;
             _idleBaseMessage = (placeholder == "ERROR" || placeholder == "SIN CÁM")
                 ? placeholder
                 : "Esperando matrícula";
@@ -867,6 +1279,8 @@ namespace ProyectoRAIA.LicensePlateAR
             TMP_FontAsset font = uiFont != null ? uiFont : TMP_Settings.defaultFontAsset;
 
             Sprite cardSprite = CreateSmokedGlassCardSprite(256, 40f, 2f);
+            _redGlassSprite = CreateRedLiquidGlassSprite(256, 34f, 2.0f);
+            _amberGlassSprite = CreateAmberLiquidGlassSprite(256, 34f, 2.0f);
             Sprite plateSprite = CreateSpanishPlateSprite(512, 116);
             Sprite pillSprite = CreateSolidRoundedSprite(64, 30f);
             Sprite gradientPillSprite = CreateGradientPillSprite(256, 32);
@@ -890,6 +1304,64 @@ namespace ProyectoRAIA.LicensePlateAR
             _previewImage = rawGo.AddComponent<RawImage>();
             _previewImage.color = Color.black;
             StretchFull(_previewImage.rectTransform);
+
+            // 1.5. Caja táctica roja animada sobre el vehículo completo (solo si está en BÚSQUEDA Y CAPTURA)
+            var wantedGo = new GameObject("WantedVehicleOverlay");
+            wantedGo.transform.SetParent(canvasGo.transform, false);
+            _wantedVehicleBox = wantedGo.AddComponent<RectTransform>();
+            _wantedVehicleGroup = wantedGo.AddComponent<CanvasGroup>();
+            _wantedVehicleGroup.alpha = 0f;
+
+            var wantedFillGo = new GameObject("WantedFill");
+            wantedFillGo.transform.SetParent(wantedGo.transform, false);
+            _wantedVehicleFill = wantedFillGo.AddComponent<Image>();
+            _wantedVehicleFill.color = new Color(1.0f, 0.14f, 0.22f, 0.12f);
+            StretchFull(_wantedVehicleFill.rectTransform);
+
+            // 4 esquinas tácticas rojas gruesas (sin etiqueta encima del coche)
+            BuildCornerBrackets(wantedGo.transform, 28f, 4f, new Color(1.0f, 0.22f, 0.28f, 0.96f));
+
+            wantedGo.SetActive(false);
+
+            // 1.6. Banner superior centrado estilo Liquid Glass (rojo búsqueda/captura o amarillo warning)
+            var topBannerGo = new GameObject("TopWantedLiquidGlassBanner");
+            topBannerGo.transform.SetParent(canvasGo.transform, false);
+            _wantedBannerBg = topBannerGo.AddComponent<Image>();
+            _wantedBannerBg.sprite = _redGlassSprite;
+            _wantedBannerBg.type = Image.Type.Sliced;
+            _wantedBannerBg.pixelsPerUnitMultiplier = 2.6f;
+            _wantedBannerBg.color = Color.white;
+            _wantedTopBannerGroup = topBannerGo.AddComponent<CanvasGroup>();
+            _wantedTopBannerGroup.alpha = 0f;
+            _wantedTopBannerRect = _wantedBannerBg.rectTransform;
+            _wantedTopBannerRect.anchorMin = new Vector2(0.5f, 1f);
+            _wantedTopBannerRect.anchorMax = new Vector2(0.5f, 1f);
+            _wantedTopBannerRect.pivot = new Vector2(0.5f, 1f);
+            _wantedTopBannerRect.sizeDelta = new Vector2(400f, 54f);
+            _wantedTopBannerRect.anchoredPosition = new Vector2(0f, -22f);
+
+            // Texto limpio centrado en blanco puro, negrita marcada y tamaño grande
+            var bannerTxtGo = new GameObject("TopWantedBannerText");
+            bannerTxtGo.transform.SetParent(topBannerGo.transform, false);
+            _wantedBannerText = bannerTxtGo.AddComponent<TextMeshProUGUI>();
+            if (font != null) _wantedBannerText.font = font;
+            _wantedBannerText.text = "¡Vehículo en Búsqueda y Captura!";
+            _wantedBannerText.fontSize = 19.5f;
+            _wantedBannerText.fontStyle = FontStyles.Bold;
+            _wantedBannerText.color = Color.white;
+            _wantedBannerText.alignment = TextAlignmentOptions.Center;
+            _wantedBannerText.characterSpacing = 0.5f;
+            _wantedBannerText.textWrappingMode = TextWrappingModes.NoWrap;
+            var bannerMat = new Material(_wantedBannerText.fontSharedMaterial);
+            bannerMat.SetFloat(ShaderUtilities.ID_FaceDilate, 0.14f);
+            _wantedBannerText.fontMaterial = bannerMat;
+            var bannerTxtRt = _wantedBannerText.rectTransform;
+            bannerTxtRt.anchorMin = Vector2.zero;
+            bannerTxtRt.anchorMax = Vector2.one;
+            bannerTxtRt.offsetMin = new Vector2(20f, 0f);
+            bannerTxtRt.offsetMax = new Vector2(-20f, 0f);
+
+            topBannerGo.SetActive(false);
 
             // 2. Retícula minimalista de esquinas sobre la matrícula
             var reticleGo = new GameObject("PlateFocusReticle");
@@ -1150,15 +1622,55 @@ namespace ProyectoRAIA.LicensePlateAR
                 FontStyles.Bold, TextAlignmentOptions.MidlineLeft, 1.0f
             );
 
+            // Separador 4
+            CreateDivider(expandedGo.transform, -292f);
+
+            // --- SECCIÓN ESTADO BBDD (ITV / SEGURO / BÚSQUEDA Y CAPTURA) ---
+            CreateTmpLabel(
+                expandedGo.transform, font, "ESTADO ITV", 10.5f, LabelMuted,
+                new Vector2(20f, -306f), new Vector2(115f, 18f),
+                FontStyles.Normal, TextAlignmentOptions.MidlineLeft, 2.0f
+            );
+            _itvStatusText = CreateTmpLabel(
+                expandedGo.transform, font, "—", 12.5f, new Color(1f, 1f, 1f, 0.62f),
+                new Vector2(135f, -305f), new Vector2(125f, 20f),
+                FontStyles.Bold, TextAlignmentOptions.MidlineRight, 0.6f
+            );
+
+            CreateTmpLabel(
+                expandedGo.transform, font, "ESTADO SEGURO", 10.5f, LabelMuted,
+                new Vector2(20f, -334f), new Vector2(125f, 18f),
+                FontStyles.Normal, TextAlignmentOptions.MidlineLeft, 2.0f
+            );
+            _seguroStatusText = CreateTmpLabel(
+                expandedGo.transform, font, "—", 12.5f, new Color(1f, 1f, 1f, 0.62f),
+                new Vector2(145f, -333f), new Vector2(115f, 20f),
+                FontStyles.Bold, TextAlignmentOptions.MidlineRight, 0.6f
+            );
+
+            CreateTmpLabel(
+                expandedGo.transform, font, "BÚSQUEDA Y CAPTURA", 10.0f, LabelMuted,
+                new Vector2(20f, -362f), new Vector2(150f, 18f),
+                FontStyles.Normal, TextAlignmentOptions.MidlineLeft, 1.5f
+            );
+            _wantedStatusText = CreateTmpLabel(
+                expandedGo.transform, font, "—", 12.5f, new Color(1f, 1f, 1f, 0.62f),
+                new Vector2(170f, -361f), new Vector2(90f, 20f),
+                FontStyles.Bold, TextAlignmentOptions.MidlineRight, 0.8f
+            );
+
+            // Separador 5
+            CreateDivider(expandedGo.transform, -394f);
+
             // --- SECCIÓN HISTORIAL ---
             CreateTmpLabel(
                 expandedGo.transform, font, "HISTORIAL", 10.5f, LabelMuted,
-                new Vector2(20f, -296f), new Vector2(180f, 16f),
+                new Vector2(20f, -408f), new Vector2(180f, 16f),
                 FontStyles.Normal, TextAlignmentOptions.MidlineLeft, 2.5f
             );
             _historyText = CreateTmpLabel(
                 expandedGo.transform, font, "Esperando matrícula...", 14.5f, new Color(1f, 1f, 1f, 0.88f),
-                new Vector2(20f, -316f), new Vector2(240f, 22f),
+                new Vector2(20f, -428f), new Vector2(240f, 22f),
                 FontStyles.Normal, TextAlignmentOptions.MidlineLeft, 2.2f
             );
         }
@@ -1296,6 +1808,175 @@ namespace ProyectoRAIA.LicensePlateAR
             int border = Mathf.CeilToInt(cornerRadius + 6f);
             return Sprite.Create(tex, new Rect(0, 0, size, size), new Vector2(0.5f, 0.5f), 100f, 0,
                 SpriteMeshType.FullRect, new Vector4(border, border, border, border));
+        }
+
+        /// <summary>
+        /// Genera el panel Liquid Glass rojizo translúcido con borde especular cálido
+        /// para el aviso superior de Búsqueda y Captura.
+        /// </summary>
+        private static Sprite CreateRedLiquidGlassSprite(int size, float cornerRadius, float rimThickness)
+        {
+            var tex = new Texture2D(size, size, TextureFormat.RGBA32, false);
+            tex.wrapMode = TextureWrapMode.Clamp;
+            tex.filterMode = FilterMode.Bilinear;
+
+            float half = size * 0.5f;
+            float innerHalf = half - cornerRadius - 2f;
+            Color[] pixels = new Color[size * size];
+
+            for (int y = 0; y < size; y++)
+            {
+                float ny = y / (float)(size - 1);
+                for (int x = 0; x < size; x++)
+                {
+                    float dx = Mathf.Abs(x + 0.5f - half) - innerHalf;
+                    float dy = Mathf.Abs(y + 0.5f - half) - innerHalf;
+                    float dist = Mathf.Sqrt(Mathf.Max(dx, 0f) * Mathf.Max(dx, 0f) + Mathf.Max(dy, 0f) * Mathf.Max(dy, 0f))
+                               + Mathf.Min(Mathf.Max(dx, dy), 0f) - cornerRadius;
+
+                    float shapeAlpha = Mathf.Clamp01(0.5f - dist);
+                    if (shapeAlpha <= 0.001f)
+                    {
+                        pixels[y * size + x] = Color.clear;
+                        continue;
+                    }
+
+                    // Interior cristal líquido rojizo oscuro translúcido con ligero brillo superior
+                    float baseR = 0.44f + ny * 0.14f;
+                    float baseG = 0.07f + ny * 0.03f;
+                    float baseB = 0.10f + ny * 0.03f;
+                    float baseA = 0.62f;
+
+                    float rim = Mathf.Clamp01(1f - Mathf.Abs(dist + rimThickness * 0.5f) / (rimThickness * 0.7f));
+                    float r = Mathf.Lerp(baseR, 1.00f, rim * 0.70f);
+                    float g = Mathf.Lerp(baseG, 0.46f, rim * 0.55f);
+                    float b = Mathf.Lerp(baseB, 0.50f, rim * 0.55f);
+                    float a = Mathf.Clamp01(Mathf.Lerp(baseA, 0.42f + baseA * 0.58f, rim)) * shapeAlpha;
+
+                    pixels[y * size + x] = new Color(r, g, b, a);
+                }
+            }
+
+            tex.SetPixels(pixels);
+            tex.Apply();
+
+            int border = Mathf.CeilToInt(cornerRadius + 6f);
+            return Sprite.Create(tex, new Rect(0, 0, size, size), new Vector2(0.5f, 0.5f), 100f, 0,
+                SpriteMeshType.FullRect, new Vector4(border, border, border, border));
+        }
+
+        /// <summary>
+        /// Genera el panel Liquid Glass amarillo/ámbar warning translúcido con borde
+        /// especular dorado para alertas administrativas (ITV, Seguro o discrepancia de modelo).
+        /// </summary>
+        private static Sprite CreateAmberLiquidGlassSprite(int size, float cornerRadius, float rimThickness)
+        {
+            var tex = new Texture2D(size, size, TextureFormat.RGBA32, false);
+            tex.wrapMode = TextureWrapMode.Clamp;
+            tex.filterMode = FilterMode.Bilinear;
+
+            float half = size * 0.5f;
+            float innerHalf = half - cornerRadius - 2f;
+            Color[] pixels = new Color[size * size];
+
+            for (int y = 0; y < size; y++)
+            {
+                float ny = y / (float)(size - 1);
+                for (int x = 0; x < size; x++)
+                {
+                    float dx = Mathf.Abs(x + 0.5f - half) - innerHalf;
+                    float dy = Mathf.Abs(y + 0.5f - half) - innerHalf;
+                    float dist = Mathf.Sqrt(Mathf.Max(dx, 0f) * Mathf.Max(dx, 0f) + Mathf.Max(dy, 0f) * Mathf.Max(dy, 0f))
+                               + Mathf.Min(Mathf.Max(dx, dy), 0f) - cornerRadius;
+
+                    float shapeAlpha = Mathf.Clamp01(0.5f - dist);
+                    if (shapeAlpha <= 0.001f)
+                    {
+                        pixels[y * size + x] = Color.clear;
+                        continue;
+                    }
+
+                    // Interior cristal líquido ámbar/amarillo warning oscuro translúcido (alto contraste para texto blanco)
+                    float baseR = 0.56f + ny * 0.14f;
+                    float baseG = 0.39f + ny * 0.10f;
+                    float baseB = 0.05f + ny * 0.03f;
+                    float baseA = 0.64f;
+
+                    float rim = Mathf.Clamp01(1f - Mathf.Abs(dist + rimThickness * 0.5f) / (rimThickness * 0.7f));
+                    float r = Mathf.Lerp(baseR, 1.00f, rim * 0.75f);
+                    float g = Mathf.Lerp(baseG, 0.84f, rim * 0.72f);
+                    float b = Mathf.Lerp(baseB, 0.32f, rim * 0.60f);
+                    float a = Mathf.Clamp01(Mathf.Lerp(baseA, 0.42f + baseA * 0.58f, rim)) * shapeAlpha;
+
+                    pixels[y * size + x] = new Color(r, g, b, a);
+                }
+            }
+
+            tex.SetPixels(pixels);
+            tex.Apply();
+
+            int border = Mathf.CeilToInt(cornerRadius + 6f);
+            return Sprite.Create(tex, new Rect(0, 0, size, size), new Vector2(0.5f, 0.5f), 100f, 0,
+                SpriteMeshType.FullRect, new Vector4(border, border, border, border));
+        }
+
+        /// <summary>
+        /// Genera un icono vectorial minimalista estilo Apple SF Symbols (exclamationmark.triangle):
+        /// triángulo outline con esquinas suavemente redondeadas y '!' redondeado en blanco puro.
+        /// </summary>
+        private static Sprite CreateAppleAlertIconSprite(int size)
+        {
+            var tex = new Texture2D(size, size, TextureFormat.RGBA32, false);
+            tex.wrapMode = TextureWrapMode.Clamp;
+            tex.filterMode = FilterMode.Bilinear;
+
+            float strokePx = size * 0.044f;
+            const float kSqrt3 = 1.7320508f;
+            Color[] pixels = new Color[size * size];
+
+            for (int y = 0; y < size; y++)
+            {
+                float ny = (y + 0.5f) / size;
+                for (int x = 0; x < size; x++)
+                {
+                    float nx = (x + 0.5f) / size;
+
+                    // SDF exacto de triángulo equilátero centrado con esquinas redondeadas (IQ)
+                    float px = Mathf.Abs((nx - 0.50f) * 2.0f);
+                    float py = (ny - 0.40f) * 2.0f;
+                    const float triR = 0.68f;
+                    px -= triR;
+                    py += triR / kSqrt3;
+                    if (px + kSqrt3 * py > 0f)
+                    {
+                        float nx2 = (px - kSqrt3 * py) * 0.5f;
+                        float ny2 = (-kSqrt3 * px - py) * 0.5f;
+                        px = nx2;
+                        py = ny2;
+                    }
+                    px -= Mathf.Clamp(px, -2f * triR, 0f);
+                    float sdTri = -Mathf.Sqrt(px * px + py * py) * Mathf.Sign(py);
+                    // Redondeo suave en los 3 vértices
+                    float dRoundedPx = (sdTri - 0.12f) * (size * 0.5f);
+                    float aTri = Mathf.Clamp01(0.5f - (Mathf.Abs(dRoundedPx) - strokePx));
+
+                    // Barra vertical '!' con puntas redondeadas
+                    float barClampedY = Mathf.Clamp(ny, 0.42f, 0.62f);
+                    float dBar = Vector2.Distance(new Vector2(nx, ny), new Vector2(0.50f, barClampedY)) * size - strokePx * 0.95f;
+                    float aBar = Mathf.Clamp01(0.5f - dBar);
+
+                    // Punto inferior '!'
+                    float dDot = Vector2.Distance(new Vector2(nx, ny), new Vector2(0.50f, 0.29f)) * size - strokePx * 1.10f;
+                    float aDot = Mathf.Clamp01(0.5f - dDot);
+
+                    float a = Mathf.Max(aTri, Mathf.Max(aBar, aDot));
+                    pixels[y * size + x] = new Color(1f, 1f, 1f, a);
+                }
+            }
+
+            tex.SetPixels(pixels);
+            tex.Apply();
+            return Sprite.Create(tex, new Rect(0, 0, size, size), new Vector2(0.5f, 0.5f), 100f);
         }
 
         /// <summary>
