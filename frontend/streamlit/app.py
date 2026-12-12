@@ -1,8 +1,10 @@
-"""Frontend web en Streamlit para el sistema de reconocimiento de matrículas AR.
+"""Panel de Control de Vehículos y Matrículas AR — Streamlit.
 
-Conecta directamente con el backend (YOLOv8n ONNX + rectificación + HOG/SVM +
-recorte de vehículo COCO + Ollama opcional) y muestra una tarjeta de cristal
-ahumado inspirada en el HUD de Unity.
+Incluye cuatro pestañas integradas sobre SQLite (``backend/data/raia_vehiculos.db``):
+1. Monitor: KPIs, alertas activas y últimas lecturas con semáforo.
+2. Base de Datos: consulta, filtrado y CRUD completo de vehículos.
+3. Historial y Alertas: registro de detecciones con exportación CSV.
+4. Testing: demo técnica interactiva paso a paso (YOLOv8n + HOG/SVM + Ollama).
 
 Ejecutar desde la raíz del proyecto:
     streamlit run frontend/streamlit/app.py
@@ -10,48 +12,98 @@ Ejecutar desde la raíz del proyecto:
 
 from __future__ import annotations
 
+import csv
+import io
+import os
 import sys
-from datetime import datetime
+from datetime import date, timedelta
 from pathlib import Path
-from time import perf_counter
+from typing import Any
 
-import cv2
-import numpy as np
 import streamlit as st
-from PIL import Image
 
-PROJECT_DIR = Path(__file__).resolve().parent.parent.parent
+FRONTEND_DIR = Path(__file__).resolve().parent
+PROJECT_DIR = FRONTEND_DIR.parent.parent
 if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
+if str(FRONTEND_DIR) not in sys.path:
+    sys.path.insert(0, str(FRONTEND_DIR))
 
-from backend.plate_zone_detector import (
-    LicensePlateRecognizer,
-    PlateDetection,
-    draw_ar_overlay,
+
+def _load_env_file(env_path: Path) -> None:
+    if not env_path.exists():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key:
+            os.environ.setdefault(key, value)
+
+
+_load_env_file(FRONTEND_DIR / ".env")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5vl:7b")
+OLLAMA_ENDPOINT = os.getenv("OLLAMA_ENDPOINT", "http://127.0.0.1:11434/api/generate")
+
+from backend.database import (
+    ETIQUETAS_AMBIENTALES,
+    VehicleDatabase,
+    evaluate_vehicle_status,
+    format_plate,
+    normalize_plate,
 )
-from backend.vehicle_identifier import VehicleBrandColor, VehicleIdentifier
+from backend.plate_zone_detector import LicensePlateRecognizer
+from backend.vehicle_identifier import VehicleIdentifier
+from testing_tab import render_eu_plate_html, render_testing_tab
 
 st.set_page_config(
-    page_title="Reconocimiento de Matrículas AR — RAIA",
+    page_title="RAIA — Control de Vehículos y Matrículas",
     page_icon="🚘",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="collapsed",
 )
 
 CUSTOM_CSS = """
 <style>
 .stApp {
-    background: radial-gradient(circle at 15% 20%, #17202b 0%, #0b0f14 55%, #07090d 100%);
+    background: radial-gradient(circle at 15% 15%, #17202b 0%, #0b0f14 55%, #07090d 100%);
     color: #f4f6f9;
 }
 .glass-card {
     background: rgba(32, 34, 40, 0.62);
     backdrop-filter: blur(18px);
     -webkit-backdrop-filter: blur(18px);
-    border: 1px solid rgba(255, 255, 255, 0.16);
-    border-radius: 22px;
-    padding: 20px 22px;
-    margin-bottom: 16px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 20px;
+    padding: 18px 20px;
+    margin-bottom: 14px;
+}
+.kpi-card {
+    background: rgba(32, 34, 40, 0.58);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 18px;
+    padding: 16px 18px;
+}
+.kpi-title {
+    font-size: 11px;
+    letter-spacing: 1.4px;
+    text-transform: uppercase;
+    color: rgba(255, 255, 255, 0.56);
+    margin-bottom: 6px;
+}
+.kpi-number {
+    font-size: 32px;
+    font-weight: 800;
+    line-height: 1.1;
+    color: #ffffff;
+}
+.kpi-sub {
+    font-size: 12px;
+    color: rgba(255, 255, 255, 0.55);
+    margin-top: 4px;
 }
 .eu-plate {
     display: flex;
@@ -139,9 +191,42 @@ CUSTOM_CSS = """
     font-weight: 700;
     color: #ffffff;
 }
+.status-pill {
+    display: inline-block;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+}
+.pill-ok {
+    background: rgba(25, 230, 155, 0.16);
+    color: #2df4a8;
+    border: 1px solid rgba(25, 230, 155, 0.40);
+}
+.pill-warn {
+    background: rgba(255, 196, 0, 0.16);
+    color: #ffd54f;
+    border: 1px solid rgba(255, 196, 0, 0.42);
+}
+.pill-crit {
+    background: rgba(255, 71, 87, 0.20);
+    color: #ff6b7a;
+    border: 1px solid rgba(255, 71, 87, 0.50);
+}
+.pill-unk {
+    background: rgba(255, 255, 255, 0.10);
+    color: rgba(255, 255, 255, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+}
 </style>
 """
 st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
+
+
+@st.cache_resource(show_spinner="Cargando base de datos...")
+def load_db() -> VehicleDatabase:
+    return VehicleDatabase()
 
 
 @st.cache_resource(show_spinner="Cargando modelos (YOLOv8n + HOG/SVM)...")
@@ -152,237 +237,411 @@ def load_recognizers() -> tuple[LicensePlateRecognizer, LicensePlateRecognizer, 
     return yolo_rec, classic_rec, veh_id
 
 
-EU_STARS_SVG = (
-    '<svg viewBox="0 0 24 24" width="22" height="22" xmlns="http://www.w3.org/2000/svg">'
-    + "".join(
-        f'<circle cx="{12 + 7.8 * np.cos(k * np.pi / 6):.2f}" '
-        f'cy="{12 + 7.8 * np.sin(k * np.pi / 6):.2f}" r="1.25" fill="#ffd426"/>'
-        for k in range(12)
-    )
-    + "</svg>"
-)
+def _parse_iso_date(value: str, fallback: date) -> date:
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except (ValueError, TypeError):
+        return fallback
 
 
-def format_plate_space(text: str) -> str:
-    return f"{text[:4]} {text[4:]}" if len(text) == 7 else text
-
-
-def render_glass_card(
-    det: PlateDetection | None,
-    elapsed_ms: float,
-    vehicle: VehicleBrandColor | None,
-) -> None:
-    if det is None:
-        st.markdown(
-            f"""
-            <div class="glass-card">
-                <div class="eu-plate">
-                    <div class="eu-strip"><span class="eu-stars">{EU_STARS_SVG}</span><span>E</span></div>
-                    <div class="eu-number" style="color: rgba(17,19,23,0.28);">---- ---</div>
-                </div>
-                <div class="metric-label">Estado</div>
-                <div class="metric-value" style="color: rgba(255,255,255,0.65);">Sin matrícula válida detectada</div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-        return
-
-    pct = det.confidence * 100.0
-    quality = "ÓPTIMA" if pct >= 90 else ("ALTA" if pct >= 80 else "MEDIA")
-    formatted = format_plate_space(det.text)
-    vehicle_line = "No solicitado"
-    if vehicle is not None:
-        vehicle_line = f"{vehicle.brand} · {vehicle.color}" if vehicle.ok else "Ollama no disponible"
-
+def _render_kpi(title: str, value: str | int, subtitle: str, accent: str = "#ffffff") -> None:
     st.markdown(
         f"""
-        <div class="glass-card">
-            <div class="eu-plate">
-                <div class="eu-strip"><span class="eu-stars">{EU_STARS_SVG}</span><span>E</span></div>
-                <div class="eu-number">{formatted}</div>
-            </div>
-            <div class="metric-row">
-                <span class="metric-label" style="margin:0;">CONFIANZA</span>
-                <span class="conf-badge">{pct:.1f}% · {quality}</span>
-            </div>
-            <div class="conf-track">
-                <div class="conf-fill" style="width:{min(100.0, max(0.0, pct)):.1f}%;"></div>
-            </div>
-            <hr class="glass-divider" />
-            <div class="metric-label">DETECTOR / TIEMPO</div>
-            <div class="metric-value">{det.detector_source.upper()} · {elapsed_ms:.1f} ms</div>
-            <hr class="glass-divider" />
-            <div class="metric-label">VEHÍCULO (YOLO COCO + OLLAMA)</div>
-            <div class="metric-value">{vehicle_line}</div>
+        <div class="kpi-card">
+            <div class="kpi-title">{title}</div>
+            <div class="kpi-number" style="color:{accent};">{value}</div>
+            <div class="kpi-sub">{subtitle}</div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
 
-def list_sample_images() -> list[Path]:
-    exts = {".jpg", ".jpeg", ".png"}
-    return sorted(
-        p for p in PROJECT_DIR.iterdir() if p.is_file() and p.suffix.lower() in exts
+def _render_monitor_tab(db: VehicleDatabase) -> None:
+    vehicles = db.list_vehicles()
+    detections = db.list_detections(limit=100)
+
+    evaluated = [(v, evaluate_vehicle_status(v)) for v in vehicles]
+    wanted = [v for v, _ in evaluated if bool(v["busqueda_captura"])]
+    itv_expired = [v for v, s in evaluated if s.itv_days_left is not None and s.itv_days_left < 0]
+    seg_expired = [v for v, s in evaluated if s.seguro_days_left is not None and s.seguro_days_left < 0]
+    ok_count = sum(1 for _, s in evaluated if s.level == "OK")
+    crit_detections = sum(1 for d in detections if d["nivel_alerta"] == "CRITICA")
+
+    k1, k2, k3, k4 = st.columns(4)
+    with k1:
+        _render_kpi("Vehículos en BBDD", len(vehicles), f"{ok_count} totalmente en regla", "#3ef9b0")
+    with k2:
+        _render_kpi(
+            "Búsqueda y Captura",
+            len(wanted),
+            "Requieren intervención inmediata" if wanted else "Sin requisitorias activas",
+            "#ff6b7a" if wanted else "#3ef9b0",
+        )
+    with k3:
+        _render_kpi(
+            "ITV / Seguro caducados",
+            len(itv_expired) + len(seg_expired),
+            f"{len(itv_expired)} ITV · {len(seg_expired)} Seguro",
+            "#ffd54f" if (itv_expired or seg_expired) else "#3ef9b0",
+        )
+    with k4:
+        _render_kpi(
+            "Lecturas registradas",
+            len(detections),
+            f"{crit_detections} con alerta crítica",
+            "#7cc4ff",
+        )
+
+    st.markdown("")
+    col_alerts, col_recent = st.columns([1.05, 1.45], gap="large")
+
+    with col_alerts:
+        st.subheader("🚨 Alertas activas en padrón")
+        flagged = [(v, s) for v, s in evaluated if s.level in ("CRITICA", "AVISO")]
+        if not flagged:
+            st.success("Todos los vehículos registrados están en regla.")
+        else:
+            for v, s in flagged:
+                pill_cls = "pill-crit" if s.level == "CRITICA" else "pill-warn"
+                reasons = " · ".join(a.message for a in s.alerts)
+                st.markdown(
+                    f"""
+                    <div class="glass-card" style="padding:14px 16px;">
+                        <div class="metric-row" style="margin-bottom:8px;">
+                            <span style="font-size:18px;font-weight:800;letter-spacing:1.2px;">{format_plate(v['matricula'])}</span>
+                            <span class="status-pill {pill_cls}">{s.badge}</span>
+                        </div>
+                        <div style="font-size:13px;color:rgba(255,255,255,0.84);margin-bottom:6px;">
+                            <b>{v['marca']} {v['modelo']}</b> ({v['color']}) — {v['titular']}
+                        </div>
+                        <div style="font-size:12px;color:rgba(255,255,255,0.68);">{reasons}</div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+    with col_recent:
+        st.subheader("📡 Últimas lecturas registradas")
+        if not detections:
+            st.info("Todavía no hay lecturas registradas. Prueba una foto en la pestaña Testing.")
+        else:
+            level_badge = {
+                "OK": "🟢 EN REGLA",
+                "AVISO": "🟡 AVISO",
+                "CRITICA": "🔴 CRÍTICA",
+                "DESCONOCIDO": "⚪ NO REGISTRADO",
+            }
+            rows = [
+                {
+                    "Fecha / Hora": d["fecha_hora"],
+                    "Matrícula": format_plate(d["matricula"]),
+                    "Estado": level_badge.get(d["nivel_alerta"], d["nivel_alerta"]),
+                    "Confianza": f"{d['confianza']:.1%}",
+                    "Origen": d["origen"],
+                    "Alertas": d["alertas_resumen"],
+                }
+                for d in detections[:15]
+            ]
+            st.dataframe(rows, width="stretch", hide_index=True)
+
+            # Pequeño gráfico resumen de estado de la BBDD
+            st.subheader("Distribución de estado del padrón")
+            chart_data = {
+                "Estado": ["En regla", "Aviso", "Alerta crítica"],
+                "Vehículos": [
+                    sum(1 for _, s in evaluated if s.level == "OK"),
+                    sum(1 for _, s in evaluated if s.level == "AVISO"),
+                    sum(1 for _, s in evaluated if s.level == "CRITICA"),
+                ],
+            }
+            st.bar_chart(chart_data, x="Estado", y="Vehículos", height=220)
+
+
+def _render_database_tab(db: VehicleDatabase) -> None:
+    st.subheader("Base de datos de vehículos")
+
+    f1, f2 = st.columns([1.6, 1.0])
+    with f1:
+        query = st.text_input(
+            "Buscar por matrícula, titular, marca o color",
+            placeholder="Ej: 3459, Ferrari, Laura...",
+        )
+    with f2:
+        filter_mode = st.selectbox(
+            "Filtrar por situación",
+            [
+                "Todos",
+                "🔴 Búsqueda y captura",
+                "🔴 Seguro caducado",
+                "🟡 ITV caducada",
+                "🟡 Con algún aviso o alerta",
+                "🟢 En regla",
+            ],
+        )
+
+    vehicles = db.list_vehicles()
+    filtered_rows: list[dict[str, Any]] = []
+    q = query.strip().lower()
+    q_norm = normalize_plate(query)
+
+    for v in vehicles:
+        status = evaluate_vehicle_status(v)
+        if q:
+            haystack = f"{v['matricula']} {v['marca']} {v['modelo']} {v['color']} {v['titular']} {v['motivo_alerta']}".lower()
+            if q not in haystack and (not q_norm or q_norm not in v["matricula"]):
+                continue
+
+        if filter_mode == "🔴 Búsqueda y captura" and not v["busqueda_captura"]:
+            continue
+        if filter_mode == "🔴 Seguro caducado" and not (status.seguro_days_left is not None and status.seguro_days_left < 0):
+            continue
+        if filter_mode == "🟡 ITV caducada" and not (status.itv_days_left is not None and status.itv_days_left < 0):
+            continue
+        if filter_mode == "🟡 Con algún aviso o alerta" and status.level == "OK":
+            continue
+        if filter_mode == "🟢 En regla" and status.level != "OK":
+            continue
+
+        filtered_rows.append(
+            {
+                "Matrícula": format_plate(v["matricula"]),
+                "Estado": status.badge,
+                "Búsqueda/Captura": "SÍ" if v["busqueda_captura"] else "No",
+                "ITV": v["itv_caducidad"],
+                "Seguro": v["seguro_caducidad"],
+                "Marca": v["marca"],
+                "Modelo": v["modelo"],
+                "Color": v["color"],
+                "Etiqueta": v["etiqueta_ambiental"],
+                "Titular": v["titular"],
+                "Motivo / Notas": v["motivo_alerta"] or v["notas"],
+            }
+        )
+
+    st.dataframe(filtered_rows, width="stretch", hide_index=True)
+
+    st.divider()
+    crud_add, crud_edit, crud_del = st.tabs(["➕ Añadir vehículo", "✏️ Editar vehículo", "🗑️ Eliminar vehículo"])
+
+    with crud_add:
+        _, form_col, _ = st.columns([0.4, 2.2, 0.4])
+        with form_col:
+            with st.form("add_vehicle_form", clear_on_submit=True):
+                c1, c2, c3, c4 = st.columns(4)
+                plate_in = c1.text_input("Matrícula *", placeholder="1234 BCD")
+                marca_in = c2.text_input("Marca", placeholder="Seat")
+                modelo_in = c3.text_input("Modelo", placeholder="León")
+                color_in = c4.text_input("Color", placeholder="Blanco")
+
+                c5, c6, c7, c8 = st.columns(4)
+                titular_in = c5.text_input("Titular", placeholder="Nombre y apellidos")
+                etiqueta_in = c6.selectbox("Etiqueta ambiental", ETIQUETAS_AMBIENTALES, index=2)
+                itv_in = c7.date_input("Caducidad ITV", value=date.today() + timedelta(days=365))
+                seg_in = c8.date_input("Caducidad Seguro", value=date.today() + timedelta(days=365))
+
+                c9, c10 = st.columns([1.0, 2.6], vertical_alignment="bottom")
+                wanted_in = c9.toggle("🚨 En búsqueda y captura", value=False)
+                motivo_in = c10.text_input("Motivo de alerta (si aplica)", placeholder="Ej: Robo denunciado, orden judicial...")
+                notas_in = st.text_area("Observaciones / notas", height=76)
+
+                _, btn_col = st.columns([3.0, 1.0])
+                submitted = btn_col.form_submit_button("Guardar vehículo", type="primary", width="stretch")
+                if submitted:
+                    norm = normalize_plate(plate_in)
+                    if len(norm) < 4:
+                        st.error("Introduce una matrícula válida.")
+                    else:
+                        db.upsert_vehicle(
+                            {
+                                "matricula": norm,
+                                "marca": marca_in,
+                                "modelo": modelo_in,
+                                "color": color_in,
+                                "titular": titular_in,
+                                "etiqueta_ambiental": etiqueta_in,
+                                "itv_caducidad": itv_in.isoformat(),
+                                "seguro_caducidad": seg_in.isoformat(),
+                                "busqueda_captura": wanted_in,
+                                "motivo_alerta": motivo_in,
+                                "notas": notas_in,
+                            }
+                        )
+                        st.success(f"Vehículo {format_plate(norm)} guardado correctamente.")
+                        st.rerun()
+
+    with crud_edit:
+        if not vehicles:
+            st.info("No hay vehículos registrados para editar.")
+        else:
+            _, form_col, _ = st.columns([0.4, 2.2, 0.4])
+            with form_col:
+                plate_options = [v["matricula"] for v in vehicles]
+                selected_plate = st.selectbox(
+                    "Selecciona matrícula a editar",
+                    plate_options,
+                    format_func=format_plate,
+                )
+                current = db.get_vehicle(selected_plate)
+                if current is not None:
+                    st.markdown(render_eu_plate_html(current["matricula"]), unsafe_allow_html=True)
+                    with st.form(f"edit_vehicle_form_{selected_plate}"):
+                        c1, c2, c3 = st.columns(3)
+                        marca_ed = c1.text_input("Marca", value=current["marca"])
+                        modelo_ed = c2.text_input("Modelo", value=current["modelo"])
+                        color_ed = c3.text_input("Color", value=current["color"])
+
+                        c4, c5, c6, c7 = st.columns(4)
+                        titular_ed = c4.text_input("Titular", value=current["titular"])
+                        etq_idx = (
+                            ETIQUETAS_AMBIENTALES.index(current["etiqueta_ambiental"])
+                            if current["etiqueta_ambiental"] in ETIQUETAS_AMBIENTALES
+                            else 2
+                        )
+                        etiqueta_ed = c5.selectbox("Etiqueta ambiental", ETIQUETAS_AMBIENTALES, index=etq_idx)
+                        itv_ed = c6.date_input("Caducidad ITV", value=_parse_iso_date(current["itv_caducidad"], date.today()))
+                        seg_ed = c7.date_input("Caducidad Seguro", value=_parse_iso_date(current["seguro_caducidad"], date.today()))
+
+                        c8, c9 = st.columns([1.0, 2.6], vertical_alignment="bottom")
+                        wanted_ed = c8.toggle("🚨 En búsqueda y captura", value=bool(current["busqueda_captura"]))
+                        motivo_ed = c9.text_input("Motivo de alerta", value=current["motivo_alerta"])
+                        notas_ed = st.text_area("Observaciones / notas", value=current["notas"], height=76)
+
+                        _, btn_col = st.columns([3.0, 1.0])
+                        save_ed = btn_col.form_submit_button("Actualizar ficha", type="primary", width="stretch")
+                        if save_ed:
+                            db.upsert_vehicle(
+                                {
+                                    "matricula": current["matricula"],
+                                    "marca": marca_ed,
+                                    "modelo": modelo_ed,
+                                    "color": color_ed,
+                                    "titular": titular_ed,
+                                    "etiqueta_ambiental": etiqueta_ed,
+                                    "itv_caducidad": itv_ed.isoformat(),
+                                    "seguro_caducidad": seg_ed.isoformat(),
+                                    "busqueda_captura": wanted_ed,
+                                    "motivo_alerta": motivo_ed,
+                                    "notas": notas_ed,
+                                }
+                            )
+                            st.success(f"Ficha de {format_plate(current['matricula'])} actualizada.")
+                            st.rerun()
+
+    with crud_del:
+        if not vehicles:
+            st.info("No hay vehículos para eliminar.")
+        else:
+            _, del_col, _ = st.columns([0.8, 1.4, 0.8])
+            with del_col:
+                del_plate = st.selectbox(
+                    "Matrícula a eliminar",
+                    [v["matricula"] for v in vehicles],
+                    format_func=format_plate,
+                    key="del_plate_select",
+                )
+                confirm = st.checkbox(f"Confirmo eliminar permanentemente {format_plate(del_plate)}")
+                if st.button("Eliminar vehículo", type="secondary", disabled=not confirm, width="stretch"):
+                    db.delete_vehicle(del_plate)
+                    st.warning(f"Vehículo {format_plate(del_plate)} eliminado.")
+                    st.rerun()
+
+
+def _render_history_tab(db: VehicleDatabase) -> None:
+    st.subheader("Historial de detecciones y alertas")
+    detections = db.list_detections(limit=500)
+
+    c1, c2, c3 = st.columns([1.4, 1.0, 1.0])
+    with c1:
+        plate_filter = st.text_input("Filtrar por matrícula", placeholder="Ej: 3435 MNF")
+    with c2:
+        level_filter = st.multiselect(
+            "Nivel de alerta",
+            ["CRITICA", "AVISO", "OK", "DESCONOCIDO"],
+            default=["CRITICA", "AVISO", "OK", "DESCONOCIDO"],
+        )
+    with c3:
+        st.markdown("<div style='height:26px;'></div>", unsafe_allow_html=True)
+        if st.button("Limpiar historial", type="secondary"):
+            db.clear_detections()
+            st.rerun()
+
+    p_norm = normalize_plate(plate_filter)
+    filtered = [
+        d for d in detections
+        if d["nivel_alerta"] in level_filter
+        and (not p_norm or p_norm in d["matricula"])
+    ]
+
+    if not filtered:
+        st.info("No hay detecciones que coincidan con el filtro actual.")
+        return
+
+    level_badge = {
+        "OK": "🟢 EN REGLA",
+        "AVISO": "🟡 AVISO",
+        "CRITICA": "🔴 CRÍTICA",
+        "DESCONOCIDO": "⚪ NO REGISTRADO",
+    }
+    table_rows = [
+        {
+            "ID": d["id"],
+            "Fecha / Hora": d["fecha_hora"],
+            "Matrícula": format_plate(d["matricula"]),
+            "Nivel": level_badge.get(d["nivel_alerta"], d["nivel_alerta"]),
+            "Confianza": f"{d['confianza']:.1%}",
+            "Detector": d["detector"],
+            "Origen": d["origen"],
+            "Marca IA": d["marca_detectada"] or "—",
+            "Color IA": d["color_detectado"] or "—",
+            "Alertas": d["alertas_resumen"],
+        }
+        for d in filtered
+    ]
+    st.dataframe(table_rows, width="stretch", hide_index=True)
+
+    # Exportación a CSV
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=list(table_rows[0].keys()))
+    writer.writeheader()
+    writer.writerows(table_rows)
+    st.download_button(
+        label="⬇️ Exportar historial filtrado a CSV",
+        data=buf.getvalue().encode("utf-8-sig"),
+        file_name="raia_historial_detecciones.csv",
+        mime="text/csv",
     )
 
 
 def main() -> None:
-    st.title("Reconocimiento de Matrículas AR")
-    st.caption("Pipeline híbrido: YOLOv8n ONNX + rectificación geométrica + vuestro HOG + SVM lineal")
+    st.title("🚘 RAIA — Sistema de Control de Vehículos y Matrículas")
 
+    db = load_db()
     yolo_rec, classic_rec, vehicle_id = load_recognizers()
 
-    if "history" not in st.session_state:
-        st.session_state["history"] = []
-
-    with st.sidebar:
-        st.header("Configuración")
-        source_mode = st.radio(
-            "Origen de imagen",
-            ["Fotos del proyecto", "Subir imagen", "Cámara web"],
-        )
-        use_yolo = st.toggle("Usar YOLOv8n ONNX (recomendado)", value=True)
-        strict_spanish = st.toggle("Solo formato español (NNNN LLL)", value=True)
-        min_conf = st.slider("Confianza mínima", 0.50, 0.95, 0.70, 0.02)
-
-        st.divider()
-        use_ollama = st.toggle("Identificar marca y color (Ollama)", value=False)
-        ollama_model = st.text_input("Modelo Ollama", value="qwen2.5vl:7b", disabled=not use_ollama)
-        ollama_url = st.text_input(
-            "Endpoint Ollama",
-            value="http://127.0.0.1:11434/api/generate",
-            disabled=not use_ollama,
-        )
-
-    image_bgr: np.ndarray | None = None
-    image_label = ""
-
-    if source_mode == "Fotos del proyecto":
-        samples = list_sample_images()
-        if not samples:
-            st.warning("No se encontraron imágenes de muestra en la raíz del proyecto.")
-            return
-        selected = st.selectbox("Elige una imagen de prueba", samples, format_func=lambda p: p.name)
-        image_bgr = cv2.imread(str(selected))
-        image_label = selected.name
-    elif source_mode == "Subir imagen":
-        uploaded = st.file_uploader("Sube una fotografía de un coche", type=["jpg", "jpeg", "png"])
-        if uploaded is not None:
-            pil_img = Image.open(uploaded).convert("RGB")
-            image_bgr = cv2.cvtColor(np.asarray(pil_img), cv2.COLOR_RGB2BGR)
-            image_label = uploaded.name
-    else:
-        cam_photo = st.camera_input("Captura una foto con tu cámara")
-        if cam_photo is not None:
-            pil_img = Image.open(cam_photo).convert("RGB")
-            image_bgr = cv2.cvtColor(np.asarray(pil_img), cv2.COLOR_RGB2BGR)
-            image_label = "Cámara web"
-
-    if image_bgr is None:
-        st.info("Selecciona o sube una imagen para ejecutar el reconocimiento.")
-        return
-
-    recognizer = yolo_rec if use_yolo else classic_rec
-    t0 = perf_counter()
-    detections = recognizer.detect_and_read(
-        image_bgr,
-        strict_spanish_only=strict_spanish,
-        min_confidence=min_conf,
+    tab_monitor, tab_db, tab_history, tab_testing = st.tabs(
+        ["📊 Monitor", "🗄️ Base de Datos", "🚨 Historial y Alertas", "🧪 Testing"]
     )
-    elapsed_ms = (perf_counter() - t0) * 1000.0
 
-    primary = detections[0] if detections else None
-    vehicle_info: VehicleBrandColor | None = None
-    if primary is not None and use_ollama:
-        with st.spinner("Recortando coche con YOLOv8n COCO y consultando Ollama..."):
-            crop_bgr = vehicle_id.crop_vehicle_for_plate(image_bgr, primary.bbox, max_side=512)
-            vehicle_info = vehicle_id.identify_with_ollama(
-                crop_bgr, endpoint=ollama_url, model=ollama_model
-            )
+    with tab_monitor:
+        _render_monitor_tab(db)
 
-    if primary is not None:
-        entry = {
-            "Hora": datetime.now().strftime("%H:%M:%S"),
-            "Imagen": image_label,
-            "Matrícula": format_plate_space(primary.text),
-            "Confianza": f"{primary.confidence:.1%}",
-            "Detector": primary.detector_source,
-            "Tiempo": f"{elapsed_ms:.1f} ms",
-        }
-        if not st.session_state["history"] or st.session_state["history"][0]["Imagen"] != image_label or st.session_state["history"][0]["Matrícula"] != entry["Matrícula"]:
-            st.session_state["history"].insert(0, entry)
-            st.session_state["history"] = st.session_state["history"][:15]
+    with tab_db:
+        _render_database_tab(db)
 
-    col_left, col_right = st.columns([1.05, 1.95], gap="large")
+    with tab_history:
+        _render_history_tab(db)
 
-    with col_left:
-        render_glass_card(primary, elapsed_ms, vehicle_info)
-        if len(detections) > 1:
-            st.caption(f"También detectadas en la escena: {', '.join(format_plate_space(d.text) for d in detections[1:])}")
-        if st.session_state["history"]:
-            st.subheader("Historial de sesión")
-            st.dataframe(st.session_state["history"], width="stretch", hide_index=True)
-
-    with col_right:
-        overlay_bgr = draw_ar_overlay(image_bgr, detections)
-        overlay_rgb = cv2.cvtColor(overlay_bgr, cv2.COLOR_BGR2RGB)
-        st.image(overlay_rgb, caption=f"Resultado AR — {image_label}", width="stretch")
-
-    if primary is not None:
-        with st.expander("Inspección paso a paso del pipeline (rectificación + segmentación + HOG/SVM)", expanded=True):
-            p1, p2 = st.columns(2)
-            rect_vis = primary.rectified_plate.copy()
-            for ch in primary.characters:
-                x1, y1, x2, y2 = ch.box
-                cv2.rectangle(rect_vis, (x1, y1), (x2, y2), (0, 230, 118), 2)
-            with p1:
-                st.image(
-                    cv2.cvtColor(rect_vis, cv2.COLOR_BGR2RGB),
-                    caption="1. Zona rectificada (260×64 px) + cajas de caracteres",
-                    width="stretch",
-                )
-            with p2:
-                st.image(
-                    primary.binary_mask,
-                    caption="2. Máscara adaptativa (sin banda azul)",
-                    width="stretch",
-                )
-
-            st.markdown("**3. Clasificación individual de caracteres (HOG + SVM lineal):**")
-            max_h = max(ch.crop.shape[0] for ch in primary.characters)
-            max_w = max(ch.crop.shape[1] for ch in primary.characters)
-            target_h = 128
-            scale = target_h / max(max_h, 1)
-            canvas_w = max(int(round(max_w * scale)), 96)
-            canvas_h = target_h
-
-            char_cols = st.columns(len(primary.characters))
-            for col, ch in zip(char_cols, primary.characters):
-                ch_h, ch_w = ch.crop.shape[:2]
-                new_w = max(1, min(canvas_w, int(round(ch_w * scale))))
-                new_h = max(1, min(canvas_h, int(round(ch_h * scale))))
-                resized = cv2.resize(ch.crop, (new_w, new_h), interpolation=cv2.INTER_CUBIC)
-                bg_val = int(np.median(resized))
-                canvas = np.full((canvas_h, canvas_w), bg_val, dtype=np.uint8)
-                y_off = (canvas_h - new_h) // 2
-                x_off = (canvas_w - new_w) // 2
-                canvas[y_off : y_off + new_h, x_off : x_off + new_w] = resized
-                with col:
-                    st.image(canvas, width="stretch")
-                    st.markdown(
-                        f"<div style='text-align:center;font-weight:700;'>{ch.label} ({ch.confidence:.0%})</div>",
-                        unsafe_allow_html=True,
-                    )
-
-            if vehicle_info is not None:
-                st.markdown("**4. Recorte del vehículo enviado a Ollama (YOLOv8n COCO):**")
-                st.image(
-                    cv2.cvtColor(vehicle_info.crop_bgr, cv2.COLOR_BGR2RGB),
-                    caption=f"Marca: {vehicle_info.brand} | Color: {vehicle_info.color}",
-                    width=360,
-                )
+    with tab_testing:
+        render_testing_tab(
+            project_dir=PROJECT_DIR,
+            db=db,
+            yolo_rec=yolo_rec,
+            classic_rec=classic_rec,
+            vehicle_id=vehicle_id,
+            ollama_model=OLLAMA_MODEL,
+            ollama_endpoint=OLLAMA_ENDPOINT,
+        )
 
 
 if __name__ == "__main__":

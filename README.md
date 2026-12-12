@@ -17,14 +17,18 @@ Proyecto_RAIA/
 │   ├── plate_ocr_visualization.py         # Gráficas de dataset y matriz de confusión
 │   └── export_svm_for_unity.py            # Exporta plate_character_svm.joblib a JSON para Unity
 │
-├── backend/                               # Pipeline de detección, OCR e identificación de vehículo
+├── backend/                               # Pipeline de detección, OCR, BBDD e identificación
+│   ├── database.py                        # Base de datos SQLite (vehículos + historial + alertas)
 │   ├── plate_zone_detector.py             # YOLOv8n ONNX + fallback clásico + rectificación + HOG/SVM
 │   ├── vehicle_identifier.py              # YOLOv8n COCO ONNX (recorte del coche) + Ollama opcional
-│   └── demo_plate_ar_pipeline.py          # Demo CLI paso a paso (imágenes y webcam)
+│   ├── demo_plate_ar_pipeline.py          # Demo CLI paso a paso (imágenes y webcam)
+│   └── data/raia_vehiculos.db             # SQLite autogenerada con vehículos y detecciones
 │
 ├── frontend/                              # Interfaces de usuario
 │   ├── streamlit/
-│   │   └── app.py                         # App web interactiva (tarjeta glass, inspección y webcam)
+│   │   ├── app.py                         # Panel web (Monitor, Base de Datos CRUD, Historial y Testing)
+│   │   ├── testing_tab.py                 # Pestaña de Testing e inspección paso a paso del pipeline
+│   │   └── .env                           # Configuración de OLLAMA_MODEL y OLLAMA_ENDPOINT
 │   └── unity/
 │       └── Assets/
 │           ├── Models/                    # Modelos ONNX para Unity Inference Engine (Sentis)
