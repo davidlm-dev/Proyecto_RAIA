@@ -804,8 +804,8 @@ div[data-testid="stTab"][role="tab"][aria-selected="true"] {
     justify-content: center;
     align-items: center;
     gap: 6px;
-    margin-top: 6px;
-    padding: 5px 8px;
+    margin: 6px 0 12px 0;
+    padding: 6px 8px;
     border-radius: 10px;
     background: rgba(255, 255, 255, 0.07);
     border: 1px solid rgba(255, 255, 255, 0.14);
@@ -827,6 +827,7 @@ div[data-testid="stExpander"] {
     border-radius: 22px !important;
 }
 div[data-testid="stForm"] { padding: 24px 26px !important; }
+div[data-testid="stExpanderDetails"] { padding: 12px 22px 22px 22px !important; }
 div[data-testid="stElementContainer"]:has(.lg-panel-marker) {
     display: none !important;
     margin: 0 !important;
