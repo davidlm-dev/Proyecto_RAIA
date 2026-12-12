@@ -1,0 +1,483 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#f5f4f0" />
+  <meta name="description" content="Presentación técnica del sistema de reconocimiento de matrículas y alertas AR del Proyecto RAIA." />
+  <title>Proyecto RAIA — Defensa técnica</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="deck-topbar">
+    <a class="wordmark" href="#slide-1" aria-label="Volver a portada"><span>RAIA</span><i></i><small>DEFENSA ML &amp; AR</small></a>
+    <div class="topbar-center" id="chapterName">PORTADA</div>
+    <button class="present-toggle" id="presentationToggle" type="button" aria-pressed="false">
+      <span class="present-icon">⛶</span> Modo presentación
+    </button>
+  </header>
+
+  <div class="progress-track" id="progressTrack" role="progressbar" aria-label="Progreso de la presentación" aria-valuemin="1" aria-valuemax="13" aria-valuenow="1"></div>
+  <main class="deck" id="deck" aria-label="Presentación Proyecto RAIA">
+    <!-- SLIDE 1: PORTADA -->
+    <section class="slide cover-slide" id="slide-1" data-slide="0" data-title="PORTADA" aria-labelledby="coverTitle">
+      <div class="slide-content cover-content">
+        <div class="cover-layout">
+          <div class="cover-copy">
+            <p class="overline">SISTEMA DE RECONOCIMIENTO DE MATRÍCULAS Y ALERTAS AR</p>
+            <h1 id="coverTitle">De píxeles<br> a <em>identidad.</em></h1>
+            <p class="cover-intro">Un sistema end-to-end de visión artificial y Realidad Aumentada que localiza matrículas, lee sus caracteres con HOG + SVM, consulta una base de datos de vehículos y dispara alertas en tiempo real.</p>
+            <div class="cover-meta">
+              <div><small>ASIGNATURA</small><strong>Proyecto RAIA · Machine Learning</strong></div>
+              <div><small>CURSO</small><strong>4º Ingeniería Telemática</strong></div>
+              <div><small>EQUIPO</small><strong>Nombres pendientes de añadir</strong></div>
+            </div>
+            <button class="primary-button" id="startButton">Empezar defensa <span>→</span></button>
+          </div>
+          <div class="cover-art" aria-label="Ilustración esquemática de una matrícula europea">
+            <div class="target-frame"><i></i><i></i><i></i><i></i></div>
+            <div class="plate-drawing"><span>E</span><b>3459 HXN</b></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SLIDE 2: REPOSITORIO -->
+    <section class="slide" id="slide-2" data-slide="1" data-title="ESTRUCTURA DEL REPOSITORIO" aria-labelledby="repoTitle">
+      <div class="slide-content">
+        <header class="slide-heading">
+          <div><span class="eyebrow">01 / REPOSITORIO</span><h2 id="repoTitle">Un proyecto.<br><em>Tres capas de trabajo.</em></h2></div>
+          <p>Arquitectura modular separada en entrenamiento del clasificador, backend (visión + SQLite + FastAPI) y dos frontends independientes (Streamlit y Unity).</p>
+        </header>
+        <div class="repo-map">
+          <div class="repo-root"><span class="folder-icon">▱</span><strong>Proyecto_RAIA/</strong></div>
+          <div class="repo-branches">
+            <article class="repo-card repo-training">
+              <div class="repo-card-top"><span>01</span><b>ENTRENAMIENTO</b></div>
+              <h3>entrenamiento/</h3>
+              <ul>
+                <li><code>license_plate_ocr.py</code><span>HOG + LinearSVC · Train/Test UC3M-LP</span></li>
+                <li><code>plate_ocr_visualization.py</code><span>Distribución y matriz de confusión</span></li>
+                <li><code>export_svm_for_unity.py</code><span>Modelo joblib → JSON para C#</span></li>
+              </ul>
+            </article>
+            <article class="repo-card repo-backend">
+              <div class="repo-card-top"><span>02</span><b>BACKEND PYTHON</b></div>
+              <h3>backend/</h3>
+              <ul>
+                <li><code>plate_zone_detector.py</code><span>YOLOv8n ONNX · rectificación · OCR</span></li>
+                <li><code>vehicle_identifier.py</code><span>YOLOv8n COCO · Ollama (marca/color)</span></li>
+                <li><code>database.py · api_server.py</code><span>SQLite + FastAPI REST para Unity</span></li>
+              </ul>
+            </article>
+            <article class="repo-card repo-frontend">
+              <div class="repo-card-top"><span>03</span><b>FRONTENDS</b></div>
+              <h3>frontend/</h3>
+              <ul>
+                <li><code>streamlit/app.py · testing_tab.py</code><span>Monitor · BBDD CRUD · Historial · Testing</span></li>
+                <li><code>unity/Assets/Scripts/</code><span>AR / Webcam · HUD Liquid Glass · Alertas</span></li>
+                <li><code>artifacts/ · unity/Models/</code><span>ONNX matrícula/COCO + pesos SVM</span></li>
+              </ul>
+            </article>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SLIDE 3: DATOS Y PREPARACIÓN -->
+    <section class="slide" id="slide-3" data-slide="2" data-title="DATOS Y PREPARACIÓN" aria-labelledby="dataTitle">
+      <div class="slide-content">
+        <header class="slide-heading">
+          <div><span class="eyebrow">02 / DATOS Y PREPARACIÓN</span><h2 id="dataTitle">Del dataset<br><em>al vector.</em></h2></div>
+          <p>El clasificador aprende a partir de recortes de caracteres anotados en UC3M-LP, normalizados a resolución fija y descritos mediante gradientes orientados.</p>
+        </header>
+        <div class="data-architecture">
+          <div class="data-pipeline" aria-label="Flujo de datos: dataset, anotaciones, normalización y descriptor HOG">
+            <article class="data-stage">
+              <span class="stage-number">01</span><span class="stage-icon">▤</span>
+              <h3>Dataset UC3M-LP</h3><p>Particiones <b>train</b> y <b>test</b></p>
+              <div class="stage-file">Imagen JPG + anotación JSON</div>
+            </article>
+            <span class="pipeline-arrow" aria-hidden="true">→</span>
+            <article class="data-stage">
+              <span class="stage-number">02</span><span class="stage-icon">⌗</span>
+              <h3>Recorte anotado</h3><p>Una caja delimitadora por carácter</p>
+              <div class="stage-file">bbox_coord → char_id</div>
+            </article>
+            <span class="pipeline-arrow" aria-hidden="true">→</span>
+            <article class="data-stage">
+              <span class="stage-number">03</span><span class="stage-icon">▧</span>
+              <h3>Normalización</h3><p>Escala de grises · tamaño fijo</p>
+              <div class="stage-file">24 × 32 píxeles</div>
+            </article>
+            <span class="pipeline-arrow" aria-hidden="true">→</span>
+            <article class="data-stage feature-stage">
+              <span class="stage-number">04</span><span class="stage-icon">▦</span>
+              <h3>Descriptor HOG</h3><p>Forma del carácter → vector</p>
+              <div class="stage-file">1.260 características</div>
+            </article>
+          </div>
+          <div class="dataset-detail">
+            <div class="dataset-facts">
+              <div><small>UBICACIÓN ESPERADA</small><code>../datasets/UC3M-LP/{train,test}</code></div>
+              <div><small>CLASES</small><strong>34 caracteres (dígitos + letras EU)</strong></div>
+              <div><small>EVALUACIÓN</small><strong>491 matrículas en split test</strong></div>
+            </div>
+            <figure class="media-preview-card">
+              <img class="zoomable" src="./assets/ejemplos_caracteres.png" alt="Ejemplos reales de caracteres recortados del dataset UC3M-LP" />
+              <figcaption>Recortes reales del dataset UC3M-LP normalizados a 24 × 32 px (clic para ampliar)</figcaption>
+            </figure>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SLIDE 4: DETECCIÓN DE MATRÍCULAS -->
+    <section class="slide" id="slide-4" data-slide="3" data-title="DETECCIÓN DE MATRÍCULAS" aria-labelledby="detectTitle">
+      <div class="slide-content">
+        <header class="slide-heading">
+          <div><span class="eyebrow">03 / DETECCIÓN</span><h2 id="detectTitle">Primero, encontrar<br><em>la placa.</em></h2></div>
+          <p>Combinamos localización rápida con YOLOv8n ONNX (OpenCV DNN en Python y Unity AI Inference en GPU) con un detector clásico geométrico seleccionable.</p>
+        </header>
+        <div class="detector-grid" role="img" aria-label="Diagrama de decisión YOLO o detector clásico; ambas rutas pasan a rectificación de matrícula">
+          <article class="det-box det-input">
+            <span class="node-kicker">01 · ENTRADA</span>
+            <h3>Frame de cámara</h3>
+            <p>Imagen BGR en OpenCV o <code>WebCamTexture</code> en Unity</p>
+          </article>
+          <div class="det-arrow">→</div>
+          <div class="det-routes">
+            <article class="det-box det-yolo">
+              <span class="node-kicker">RUTA A · PRINCIPAL</span>
+              <h3>YOLOv8n ONNX</h3>
+              <p>OpenCV DNN (Python) / Unity AI Inference GPU (Sentis). Localización exacta + refinamiento local.</p>
+            </article>
+            <article class="det-box det-classic">
+              <span class="node-kicker">RUTA B · CLÁSICA</span>
+              <h3>Detector geométrico</h3>
+              <p>Banda azul europea (E) + placa brillante + morfología de gradientes. Modo sin red neuronal.</p>
+            </article>
+          </div>
+          <div class="det-arrow">→</div>
+          <article class="det-box det-output">
+            <span class="node-kicker">PROCESAMIENTO COMÚN</span>
+            <h3>Rectificación</h3>
+            <ul>
+              <li>Paralelogramo de inclinación</li>
+              <li>Warp de perspectiva frontal</li>
+              <li>Normalización a 260 × 64 px</li>
+              <li>Enderezado por pendiente</li>
+            </ul>
+          </article>
+        </div>
+        <div class="detector-note"><b>CLAVE DE ROBUSTEZ</b><span>El refinamiento geométrico y el enderezado universal por pendiente de caracteres permiten leer matrículas inclinadas, nocturnas o a larga distancia antes de pasar al OCR.</span></div>
+      </div>
+    </section>
+
+    <!-- SLIDE 5: RECONOCIMIENTO HOG + SVM -->
+    <section class="slide" id="slide-5" data-slide="4" data-title="RECONOCIMIENTO HOG + SVM" aria-labelledby="hogTitle">
+      <div class="slide-content">
+        <header class="slide-heading">
+          <div><span class="eyebrow">04 / RECONOCIMIENTO</span><h2 id="hogTitle">Un carácter.<br><em>Un vector. Una clase.</em></h2></div>
+          <p>Eliminada la banda azul europea, la placa rectificada se segmenta con umbralización adaptativa; cada carácter se clasifica con nuestro HOG + LinearSVC.</p>
+        </header>
+        <div class="ocr-flow">
+          <article class="ocr-stage">
+            <small>01 · RECORTE</small><div class="char-sample">R</div><b>Gris · 24 × 32</b>
+          </article>
+          <div class="ocr-arrow">→</div>
+          <article class="ocr-stage">
+            <small>02 · GRADIENTES</small><div class="gradient-sample"><i></i><i></i><i></i><i></i><i></i><i></i></div><b>Magnitud + orientación</b>
+          </article>
+          <div class="ocr-arrow">→</div>
+          <article class="ocr-stage">
+            <small>03 · HOG</small><div class="hog-cells"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div><b>Celda 4×4 px · 9 bins<br>Bloques 2×2 · L2-Hys</b>
+          </article>
+          <div class="ocr-arrow">→</div>
+          <article class="ocr-stage classifier-stage">
+            <small>04 · LINEARSVC</small><div class="svm-mark">w·x + b</div><b>34 puntuaciones de clase</b>
+          </article>
+          <div class="ocr-arrow">→</div>
+          <article class="ocr-stage result-stage">
+            <small>05 · CARÁCTER</small><div class="char-result">R</div><b>Mayor score → etiqueta</b>
+          </article>
+        </div>
+        <div class="ocr-bottom">
+          <div><b>1.260</b><span>características por carácter</span></div>
+          <i></i>
+          <p>Una ventana deslizante de 7 caracteres valida el formato español <code>NNNN LLL</code>. En vídeo en directo, un estabilizador temporal aplica <b>consenso carácter a carácter</b> ponderado por confianza y bloqueo de objetivo multi-matrícula.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- SLIDE 6: ENTRENAMIENTO Y EVALUACIÓN -->
+    <section class="slide" id="slide-6" data-slide="5" data-title="ENTRENAMIENTO Y EVALUACIÓN" aria-labelledby="evalTitle">
+      <div class="slide-content">
+        <header class="slide-heading">
+          <div><span class="eyebrow">05 / ENTRENAMIENTO Y EVALUACIÓN</span><h2 id="evalTitle">Resultados del<br><em>clasificador.</em></h2></div>
+          <p>Métricas oficiales del modelo HOG + LinearSVC sobre el split test de UC3M-LP, junto con su exportación fiel a JSON (<code>395 KB</code>, error máximo <code>3.36e-6</code>).</p>
+        </header>
+        <div class="evaluation-layout">
+          <div class="metric-cards">
+            <article class="metric-card primary-metric"><small>ACIERTO POR CARÁCTER</small><strong>95,57<em>%</em></strong><span>Precisión de clasificación individual</span></article>
+            <article class="metric-card"><small>MATRÍCULA COMPLETA</small><strong>85,74<em>%</em></strong><span>421 correctas de 491 en test</span></article>
+          </div>
+          <div class="evaluation-method">
+            <div class="method-title"><span>MATRIZ DE CONFUSIÓN REAL</span><b>UC3M-LP TEST · CLIC PARA AMPLIAR</b></div>
+            <figure class="matrix-real">
+              <img class="zoomable" src="./assets/matriz_confusion.png" alt="Matriz de confusión del clasificador HOG + LinearSVC sobre UC3M-LP" />
+            </figure>
+          </div>
+        </div>
+        <div class="caveat"><b>LECTURA HONESTA</b><span>Estas métricas miden el OCR sobre cajas anotadas de UC3M-LP; el rendimiento end-to-end depende también de la detección YOLO y la iluminación real.</span></div>
+      </div>
+    </section>
+
+    <!-- SLIDE 7: BACKEND, SQLITE, FASTAPI Y STREAMLIT -->
+    <section class="slide" id="slide-7" data-slide="6" data-title="BACKEND, BBDD Y STREAMLIT" aria-labelledby="pythonTitle">
+      <div class="slide-content">
+        <header class="slide-heading">
+          <div><span class="eyebrow">06 / BACKEND · BBDD · WEB</span><h2 id="pythonTitle">Datos reales.<br><em>Cuatro vistas.</em></h2></div>
+          <p>Una base de datos SQLite compartida conecta el panel de gestión web en Streamlit con el visor AR de Unity mediante un puente REST en FastAPI.</p>
+        </header>
+        <div class="python-architecture">
+          <div class="python-node streamlit-node">
+            <small>PANEL WEB · 4 PESTAÑAS</small>
+            <b>Streamlit</b>
+            <code>frontend/streamlit/app.py</code>
+            <span>Monitor · BBDD CRUD · Historial CSV · Testing</span>
+          </div>
+          <div class="arch-arrow">⇄</div>
+          <div class="python-node backend-node">
+            <small>PERSISTENCIA + MOTOR</small>
+            <b>SQLite + Alertas</b>
+            <code>backend/database.py</code>
+            <span>ITV · Seguro · Búsqueda/Captura · Logs</span>
+          </div>
+          <div class="arch-arrow">⇄</div>
+          <div class="python-node output-node">
+            <small>PUENTE REST</small>
+            <b>FastAPI</b>
+            <code>backend/api_server.py</code>
+            <span>GET /vehiculos · POST /detecciones</span>
+          </div>
+          <div class="arch-arrow">⇄</div>
+          <div class="python-node user-node">
+            <small>TIEMPO REAL</small>
+            <b>Unity AR</b>
+            <code>VehicleDatabaseClient.cs</code>
+            <span>Consulta y registro automático</span>
+          </div>
+        </div>
+        <div class="server-note">
+          <div class="server-symbol">✓</div>
+          <div><b>ARQUITECTURA SINCRONIZADA</b><p>Cada matrícula detectada en Unity consulta su estado legal en <code>api_server.py</code> y queda registrada al instante en <code>raia_vehiculos.db</code>, apareciendo en el <b>Monitor</b> e <b>Historial</b> de Streamlit.</p></div>
+          <span class="status-pill">SQLITE + FASTAPI</span>
+        </div>
+        <div class="runtime-note"><b>PESTAÑA TESTING</b><span>Conserva la demo paso a paso (YOLO/clásico, placa rectificada, máscara, caracteres a la misma escala y Ollama configurado desde <code>.env</code>) integrada con la BBDD.</span></div>
+      </div>
+    </section>
+
+    <!-- SLIDE 8: INTEGRACIÓN UNITY Y HUD LIQUID GLASS -->
+    <section class="slide" id="slide-8" data-slide="7" data-title="UNITY, C# Y HUD LIQUID GLASS" aria-labelledby="unityTitle">
+      <div class="slide-content">
+        <header class="slide-heading">
+          <div><span class="eyebrow">07 / UNITY · C#</span><h2 id="unityTitle">Visión en vivo.<br><em>HUD Liquid Glass.</em></h2></div>
+          <p>Inferencia GPU asíncrona en Unity 6 (<code>com.unity.ai.inference</code>) combinada con nuestro clasificador HOG + SVM portado a C# puro y una interfaz dinámica estilo Apple.</p>
+        </header>
+        <div class="unity-paths">
+          <article class="unity-path webcam-path">
+            <div class="path-heading"><span>A</span><div><small>PIPELINE EN TIEMPO REAL</small><h3>WebCamPlateTester + Sentis</h3></div></div>
+            <div class="path-flow">
+              <div><b>WebCam / OBS</b><small>Intervalo adaptativo</small></div><i>→</i>
+              <div><b>YOLOv8n GPU</b><small>Readback asíncrono</small></div><i>→</i>
+              <div><b>HOG + SVM C#</b><small>Consenso temporal</small></div><i>→</i>
+              <div><b>BBDD + Ollama</b><small>ITV · Seguro · Marca</small></div>
+            </div>
+            <p>Tarjeta lateral translúcida tipo Dynamic Island (colapsada en espera, expandida al detectar): placa europea con 12 estrellas, confianza, anillo de cotejo, vehículo, <b>Estado ITV</b>, <b>Estado Seguro</b>, <b>Búsqueda y Captura</b> e historial.</p>
+          </article>
+          <article class="unity-path ar-path">
+            <div class="path-heading"><span>B</span><div><small>AR FOUNDATION MÓVIL</small><h3>ARPlateRecognizerController</h3></div></div>
+            <div class="path-flow">
+              <div><b>ARCamera</b><small>XRCpuImage → RGB24</small></div><i>→</i>
+              <div><b>PlateZone</b><small>Localización C#</small></div><i>→</i>
+              <div><b>HOG + SVM</b><small>Mismos pesos JSON</small></div><i>→</i>
+              <div><b>Raycast 3D</b><small>Cartel World-Space</small></div>
+            </div>
+            <p>Comparte el mismo clasificador C#, estabilizador y estética Liquid Glass para proyección 3D en dispositivos ARCore / ARKit.</p>
+          </article>
+        </div>
+        <div class="unity-assets">
+          <span><b>Assets/Models/</b> license_plate_yolo.onnx + yolov8n_coco.onnx</span>
+          <i>+</i>
+          <span><b>StreamingAssets/</b> plate_svm_weights.json</span>
+          <i>→</i>
+          <span><b>Scripts/LicensePlateAR/</b> 11 scripts C#</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- SLIDE 9: NUEVA — MOTOR DE ALERTAS AR -->
+    <section class="slide" id="slide-9" data-slide="8" data-title="MOTOR DE ALERTAS AR" aria-labelledby="alertsTitle">
+      <div class="slide-content">
+        <header class="slide-heading">
+          <div><span class="eyebrow">08 / ALERTAS EN TIEMPO REAL</span><h2 id="alertsTitle">Prioridad visual.<br><em>Cero ruido.</em></h2></div>
+          <p>El HUD jerarquiza las incidencias en tiempo real para que el operador distinga de un vistazo una requisitoria crítica de una infracción administrativa.</p>
+        </header>
+        <div class="alerts-grid">
+          <article class="alert-tier tier-critical">
+            <div class="tier-head">
+              <span class="tier-badge badge-red">PRIORIDAD 1 · CRÍTICA</span>
+              <small>BÚSQUEDA Y CAPTURA</small>
+            </div>
+            <div class="glass-mock mock-red">¡Vehículo en Búsqueda y Captura!</div>
+            <ul>
+              <li><b>Banner superior Liquid Glass rojizo</b> con parpadeo suave.</li>
+              <li><b>Recuadro táctico YOLO rojo</b> sobre el vehículo completo (<code>YoloVehicleDetectorUnity</code>) con animación <em>lock-on</em> y pulso sincronizado.</li>
+              <li>Máxima prioridad: anula cualquier otro aviso secundario.</li>
+            </ul>
+          </article>
+          <article class="alert-tier tier-warning">
+            <div class="tier-head">
+              <span class="tier-badge badge-amber">PRIORIDAD 2 · WARNING</span>
+              <small>ADMINISTRATIVA / MODELO</small>
+            </div>
+            <div class="glass-mock mock-amber">ITV Caducada · Seguro Caducado · Modelo No Coincide</div>
+            <ul>
+              <li><b>Banner superior Liquid Glass amarillo warning</b> con las mismas proporciones y sin recuadro YOLO sobre el coche.</li>
+              <li>Si coincide más de una incidencia muestra <b>Múltiples Alertas</b>.</li>
+              <li>Cruce inteligente de marca IA vs BBDD (ignorando color para evitar falsos positivos por iluminación).</li>
+            </ul>
+          </article>
+        </div>
+        <div class="detector-note"><b>TRAZABILIDAD COMPLETA</b><span>Cada detección confirmada se envía por <code>POST /api/detecciones</code> a SQLite con nivel <code>OK / AVISO / CRITICA</code>, actualizando en directo el Monitor de Streamlit.</span></div>
+      </div>
+    </section>
+
+    <!-- SLIDE 10: IDENTIFICACIÓN COMPLEMENTARIA DEL VEHÍCULO -->
+    <section class="slide" id="slide-10" data-slide="9" data-title="IDENTIFICACIÓN DEL VEHÍCULO (OLLAMA)" aria-labelledby="vehicleTitle">
+      <div class="slide-content">
+        <header class="slide-heading">
+          <div><span class="eyebrow">09 / VISIÓN MULTIMODAL LOCAL</span><h2 id="vehicleTitle">No lee la placa.<br><em>Verifica el coche.</em></h2></div>
+          <p>Tras consolidar la matrícula, un segundo modelo YOLO recorta únicamente el coche propietario para que Ollama local identifique marca y color sin enviar nada a la nube.</p>
+        </header>
+        <div class="vehicle-flow">
+          <div class="vehicle-step"><small>1 · LOCALIZAR</small><b>Bounding box<br>de matrícula</b><span>YOLOv8n / clásico</span></div>
+          <i>→</i>
+          <div class="vehicle-step"><small>2 · RECORTAR</small><b>YOLOv8n COCO<br>o fallback geométrico</b><span>coche exacto ≤ 512 px</span></div>
+          <i>→</i>
+          <div class="vehicle-step optional-llm"><small>3 · CONSULTA LOCAL</small><b>Ollama<br>Qwen2.5-VL 7B</b><span>JSON Schema · config .env</span></div>
+          <i>→</i>
+          <div class="vehicle-step"><small>4 · CRUCE BBDD</small><b>{ marca,<br>color }</b><span>alerta de matrícula doblada</span></div>
+        </div>
+        <div class="vehicle-caveat">
+          <span class="optional-badge">100% LOCAL</span>
+          <p>No interviene en el OCR. En Unity usa caché TTL de <b>5 minutos</b> (pensado para control de barrera/accesos) y en Streamlit se configura desde <code>frontend/streamlit/.env</code>.</p>
+          <code>vehicle_identifier.py · OllamaVehicleIdentifier.cs</code>
+        </div>
+      </div>
+    </section>
+
+    <!-- SLIDE 11: ESCENAS REALES Y DEMO VISUAL -->
+    <section class="slide" id="slide-11" data-slide="10" data-title="ESCENAS REALES Y PIPELINE" aria-labelledby="visualTitle">
+      <div class="slide-content">
+        <header class="slide-heading">
+          <div><span class="eyebrow">10 / MATERIAL VISUAL</span><h2 id="visualTitle">Escenas reales.<br><em>Pipeline verificado.</em></h2></div>
+          <p>Pruebas sobre fotografías reales en condiciones exigentes (distancia, contraluz diurno y ángulo nocturno de 35°) junto con la salida paso a paso del sistema.</p>
+        </header>
+        <div class="visual-evidence">
+          <div class="photo-grid">
+            <figure class="photo-card">
+              <div class="photo-frame">
+                <img class="zoomable" src="./assets/1.jpeg" alt="Escena urbana a distancia con varios coches" />
+              </div>
+              <figcaption><b>LARGA DISTANCIA · 1.jpeg</b><span>3459 HXN · 97,4%</span></figcaption>
+            </figure>
+            <figure class="photo-card">
+              <div class="photo-frame">
+                <img class="zoomable" src="./assets/2.jpeg" alt="Cupra en exterior diurno" />
+              </div>
+              <figcaption><b>LUZ DIURNA · 2.jpeg</b><span>3836 LMR · 98,9%</span></figcaption>
+            </figure>
+            <figure class="photo-card">
+              <div class="photo-frame">
+                <img class="zoomable" src="./assets/5.jpeg" alt="Ferrari fotografiado de noche con inclinación" />
+              </div>
+              <figcaption><b>NOCTURNA 35° · 5.jpeg</b><span>3435 MNF · 96,3%</span></figcaption>
+            </figure>
+          </div>
+          <figure class="pipeline-result-card">
+            <img class="zoomable" src="./assets/ar_pipeline_custom.png" alt="Salida paso a paso del pipeline: escena, rectificación, máscara adaptativa y clasificación HOG+SVM" />
+            <figcaption><b>SALIDA REAL DEL PIPELINE (CLIC PARA AMPLIAR)</b><span>Detección → Rectificación → Máscara adaptativa → HOG + SVM</span></figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <!-- SLIDE 12: CONCLUSIONES -->
+    <section class="slide conclusion-slide" id="slide-12" data-slide="11" data-title="CONCLUSIONES" aria-labelledby="conclusionTitle">
+      <div class="slide-content">
+        <header class="slide-heading">
+          <div><span class="eyebrow">11 / CONCLUSIONES</span><h2 id="conclusionTitle">Ingeniería modular.<br><em>Sistema completo.</em></h2></div>
+          <p>Hemos llevado un clasificador académico HOG + SVM a una arquitectura real conectada entre visión, base de datos, gestión web y Realidad Aumentada.</p>
+        </header>
+        <div class="conclusion-grid">
+          <article class="conclusion-card">
+            <span class="conclusion-number">01</span><h3>Lo construido</h3>
+            <ul>
+              <li>Detección híbrida YOLOv8n + rectificación geométrica</li>
+              <li>OCR propio HOG + LinearSVC portado a C# (JSON)</li>
+              <li>SQLite + FastAPI + Streamlit (4 pestañas)</li>
+              <li>Unity HUD Liquid Glass + alertas AR + Ollama local</li>
+            </ul>
+          </article>
+          <article class="conclusion-card">
+            <span class="conclusion-number">02</span><h3>Lo medido</h3>
+            <strong class="closing-metric">95,57<span>%</span></strong>
+            <p>Accuracy por carácter y 85,74% en matrícula completa sobre el test anotado de UC3M-LP, reforzado en vídeo con consenso temporal.</p>
+          </article>
+          <article class="conclusion-card next-card">
+            <span class="conclusion-number">03</span><h3>Siguiente trabajo</h3>
+            <ul>
+              <li>Medir mAP y latencia end-to-end en vídeo móvil</li>
+              <li>Autenticación y despliegue en red para FastAPI</li>
+              <li>Pruebas de campo con ARCore / ARKit en calle</li>
+              <li>Ampliar cobertura a matrículas especiales/motos</li>
+            </ul>
+          </article>
+        </div>
+        <div class="conclusion-line"><span>DETECCIÓN</span><i>→</i><span>HOG + SVM</span><i>→</i><span>SQLITE · FASTAPI</span><i>→</i><b>ALERTAS AR</b></div>
+      </div>
+    </section>
+
+    <!-- SLIDE 13: PREGUNTAS -->
+    <section class="slide final-slide" id="slide-13" data-slide="12" data-title="PREGUNTAS" aria-labelledby="finalTitle">
+      <div class="slide-content final-content">
+        <div class="final-left">
+          <span class="eyebrow">12 / FIN DE LA PRESENTACIÓN</span>
+          <h2 id="finalTitle">Gracias.<br><em>¿Preguntas?</em></h2>
+          <p>De píxeles a identidad.<br>Proyecto RAIA · Reconocimiento de Matrículas y Alertas AR.</p>
+          <button class="primary-button" id="restartButton">Volver al inicio <span>↺</span></button>
+        </div>
+        <div class="defense-questions">
+          <span class="eyebrow">CUATRO PREGUNTAS CLAVE PARA LA DEFENSA</span>
+          <details><summary>¿Por qué mantener HOG + LinearSVC para el OCR?</summary><p>Permite controlar cada paso geométrico, pesa solo 395 KB en JSON y corre en C# nativo en Unity con una precisión del 95,57% por carácter sin depender de servicios en la nube.</p></details>
+          <details><summary>¿Cómo se comunican Unity y Streamlit con la BBDD?</summary><p>Ambos comparten la misma base de datos SQLite (<code>raia_vehiculos.db</code>). Streamlit accede directamente vía <code>backend/database.py</code> y Unity consulta/registra lecturas mediante el puente REST <code>backend/api_server.py</code> (FastAPI).</p></details>
+          <details><summary>¿Por qué ignorar el color en la alerta de “Modelo No Coincide”?</summary><p>Con cambios de luz los modelos visuales suelen confundir grises con blancos o tonos oscuros con negro; comparar únicamente marca/modelo reduce drásticamente los falsos positivos manteniendo la detección de posibles matrículas dobladas.</p></details>
+          <details><summary>¿La evaluación del 95,57% es end-to-end?</summary><p>No: evalúa el clasificador HOG + LinearSVC sobre los recortes anotados de UC3M-LP. En escenas reales se compensa con YOLOv8n, rectificación de inclinación y consenso temporal entre frames.</p></details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="deck-controls">
+    <div class="control-hint"><kbd>←</kbd><kbd>→</kbd><span>navegar</span></div>
+    <div class="control-center"><button id="previousButton" aria-label="Diapositiva anterior">←</button><span><b id="currentSlide">01</b> / <span id="totalSlides">13</span></span><button id="nextButton" aria-label="Diapositiva siguiente">→</button></div>
+    <div class="presentation-status" id="presentationStatus" aria-live="polite"></div>
+  </footer>
+  <script src="./script.js"></script>
+</body>
+</html>
